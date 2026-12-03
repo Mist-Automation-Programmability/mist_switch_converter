@@ -640,43 +640,6 @@ app-how-it-works h3 {
   margin: 16px 0 6px;
 }
 
-.steps {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-}
-
-.steps li {
-  flex: 1 1 240px;
-  display: flex;
-  gap: 12px;
-  padding: 16px;
-  border-radius: 12px;
-  background: var(--ground);
-}
-
-.steps li > span:last-child {
-  display: flex;
-  flex-direction: column;
-  font-size: 14px;
-}
-
-.step-number {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--primary-tint);
-  color: var(--primary-text);
-  font-weight: 700;
-}
-
 .cards {
   display: flex;
   flex-wrap: wrap;
