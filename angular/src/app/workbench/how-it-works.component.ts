@@ -1,103 +1,69 @@
-import { AfterViewInit, ChangeDetectionStrategy, Component, ElementRef, EventEmitter, Input, Output, ViewChild } from '@angular/core';
-import { supportedCommands, SupportedPlatform } from '../converters/supported';
+import { AfterViewInit, ChangeDetectionStrategy, Component, ElementRef, EventEmitter, Input, OnInit, Output, ViewChild } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { CommandGroup, commandGroups, filterGroups, Platform, PLATFORMS } from './platforms';
 
 /**
- * How the page works, the platforms and the commands to save on each, and what is
- * converted. Opens from the header at any time. The list of every supported command
- * is read from the rule tables of the converter, so it is the one that is applied.
+ * The supported platforms: for each, how to save its configuration and the commands that
+ * the converter turns into the template. Opens from the header and from the start page.
+ * The commands are read from the rule tables of the converter, so they are the ones applied.
  */
 @Component({
   selector: 'app-how-it-works',
   standalone: true,
+  imports: [FormsModule],
   changeDetection: ChangeDetectionStrategy.Default,
   template: `
     <div class="overlay" (click)="close.emit()"></div>
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="how-title" #dialog tabindex="-1">
       <div class="dialog-head">
-        <h1 id="how-title">How it works</h1>
+        <h1 id="how-title">Supported platforms</h1>
         <button type="button" class="secondary-button" (click)="close.emit()">Close</button>
       </div>
 
-      <ol class="steps">
-        <li>
-          <span class="step-number" aria-hidden="true">1</span>
-          <span><strong>Add the files</strong><span class="muted">One text file per switch. Each file is read in this browser and its vendor is recognised. You can add more files at any time.</span></span>
-        </li>
-        <li>
-          <span class="step-number" aria-hidden="true">2</span>
-          <span><strong>Check the result</strong><span class="muted">See the template as JSON, what the converter decided, and the lines each part comes from.</span></span>
-        </li>
-        <li>
-          <span class="step-number" aria-hidden="true">3</span>
-          <span><strong>Download the template</strong><span class="muted">One JSON file, to import as a switch template in Mist.</span></span>
-        </li>
-      </ol>
+      <div class="pills" role="tablist" aria-label="Platform">
+        @for (entry of platforms; track entry.name) {
+          <button type="button" role="tab" class="filter-pill" [class.selected]="entry === platform" [attr.aria-selected]="entry === platform" (click)="choose(entry)">
+            <span class="vendor-square" [class]="'vendor-square ' + entry.vendor" aria-hidden="true"></span>{{ entry.name }}
+          </button>
+        }
+      </div>
+      <p class="muted small">Cisco NX-OS is not supported.</p>
 
-      <section>
-        <h2>Supported platforms, and the commands to save</h2>
-        <div class="cards">
-          <div class="card">
-            <span class="card-title"><span class="vendor-square cisco" aria-hidden="true"></span>Cisco IOS and IOS-XE</span>
-            <code>terminal length 0</code>
-            <code>show vlan brief</code>
-            <code>show running-config</code>
-            <span class="muted small">Both outputs in one file. Without the VLAN list, networks are named after their ids.</span>
-          </div>
-          <div class="card">
-            <span class="card-title"><span class="vendor-square juniper" aria-hidden="true"></span>Juniper Junos</span>
-            <code>set cli screen-length 0</code>
-            <code>show configuration | display inheritance | display set</code>
-            <span class="muted small">Interface ranges name the port profiles.</span>
-          </div>
-          <div class="card">
-            <span class="card-title"><span class="vendor-square aruba" aria-hidden="true"></span>Aruba AOS-CX</span>
-            <code>show running-config</code>
-            <span class="muted small">Keep the indentation of the blocks.</span>
-          </div>
+      <section aria-labelledby="save-title">
+        <h2 id="save-title">Save the configuration</h2>
+        <p class="muted">Type these commands on the switch, then save their output in one text file per switch.</p>
+        <div class="save-commands">
+          @for (command of platform.save; track command) {
+            <code>{{ command }}</code>
+          }
         </div>
-        <p class="muted small">Cisco NX-OS is not supported.</p>
+        <p class="muted small">{{ platform.note }}</p>
       </section>
 
-      <section>
-        <h2>What is converted</h2>
-        <div class="cards">
-          <div class="card"><strong>VLANs</strong><span class="muted small">Ids and names, subnets, DHCP snooping.</span></div>
-          <div class="card wide"><strong>Ports</strong><span class="muted small">Access or trunk, VLANs and voice VLAN, speed and duplex, 802.1X and MAC authentication with their VLANs, MAC limit, persistent MAC, MTU, QoS, PoE, storm control, DHCP trust, STP edge, admin status.</span></div>
-          <div class="card"><strong>Authentication</strong><span class="muted small">RADIUS servers and CoA, TACACS+ servers.</span></div>
-          <div class="card"><strong>System</strong><span class="muted small">NTP, DNS, syslog, SNMP v2c and v3, login banner.</span></div>
-        </div>
-        <p class="muted small">
-          Ports with the same settings share one port profile, across switches and vendors. Anything else, such as routed ports or access lists, is listed in the logs with its file and its line numbers.
-          RADIUS and TACACS+ keys are replaced by to_be_replaced. SNMP communities too, unless you choose to copy the ones in clear text.
-        </p>
-        <button type="button" class="link-button" [attr.aria-expanded]="showCommands" (click)="showCommands = !showCommands">{{ showCommands ? 'Hide' : 'See' }} every supported command, per platform</button>
-        @if (showCommands) {
-          <div class="commands">
-            @for (platform of platforms; track platform.name) {
-              <h3>{{ platform.name }}</h3>
-              @for (place of platform.places; track place.place) {
-                @if (place.converted.length > 0) {
-                  <details>
-                    <summary>{{ place.place }} <span class="muted">{{ place.converted.length }} converted, {{ place.ignored }} read and not needed</span></summary>
-                    <ul>
-                      @for (pattern of place.converted; track pattern) {
-                        <li><code>{{ pattern }}</code></li>
-                      }
-                    </ul>
-                  </details>
-                }
-              }
+      <section aria-labelledby="commands-title">
+        <h2 id="commands-title">Commands that become the template</h2>
+        <p class="muted">The converter turns these commands into networks, port profiles and settings. Other lines are left out: open a file in the page to see which of its lines were used.</p>
+        <p class="muted small">A word in angle brackets is a value, such as &lt;id&gt; for a VLAN id. ... stands for the rest of the line.</p>
+        <label class="filter wide">
+          <span class="sr-only">Filter the commands</span>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>
+          <input type="search" placeholder="Filter, for example vlan or radius" [(ngModel)]="filter" (ngModelChange)="refresh()" />
+        </label>
+        @for (group of shown; track group.title + (group.block ?? '')) {
+          <h3>{{ group.title }}@if (group.block) {{{ ' ' }}<code>{{ group.block }}</code>}</h3>
+          <ul class="command-list">
+            @for (command of group.commands; track command) {
+              <li><code>{{ command }}</code></li>
             }
-            <p class="muted small">&lt;name&gt; stands for one word, &lt;name...&gt; for the rest of the line, ... for anything.</p>
-          </div>
+          </ul>
+        }
+        @if (shown.length === 0) {
+          <p class="muted">No command contains "{{ filter }}".</p>
         }
       </section>
 
       <section class="about">
         <p class="muted small">Your configuration files are not sent anywhere: the conversion runs in this browser.</p>
-        @if (disclaimer) {
-          <p class="muted small">{{ disclaimer }}</p>
-        }
         @if (githubUrl || dockerUrl) {
           <p class="links">
             @if (githubUrl) {
@@ -112,17 +78,35 @@ import { supportedCommands, SupportedPlatform } from '../converters/supported';
     </div>
   `,
 })
-export class HowItWorksComponent implements AfterViewInit {
+export class HowItWorksComponent implements OnInit, AfterViewInit {
   @Input() githubUrl = '';
   @Input() dockerUrl = '';
-  @Input() disclaimer = '';
+  /** The vendor of the platform shown first. */
+  @Input() vendor: Platform['vendor'] = 'cisco';
   @Output() close = new EventEmitter<void>();
   @ViewChild('dialog') dialog: ElementRef<HTMLElement>;
 
-  showCommands = false;
-  readonly platforms: SupportedPlatform[] = supportedCommands();
+  readonly platforms = PLATFORMS;
+  platform: Platform = PLATFORMS[0];
+  filter = '';
+  shown: CommandGroup[] = [];
+  private groups: CommandGroup[] = [];
+
+  ngOnInit(): void {
+    this.choose(PLATFORMS.find((entry) => entry.vendor === this.vendor) ?? PLATFORMS[0]);
+  }
 
   ngAfterViewInit(): void {
     this.dialog.nativeElement.focus();
+  }
+
+  choose(platform: Platform): void {
+    this.platform = platform;
+    this.groups = commandGroups(platform.name);
+    this.refresh();
+  }
+
+  refresh(): void {
+    this.shown = filterGroups(this.groups, this.filter);
   }
 }

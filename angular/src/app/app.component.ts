@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, ElementRef, HostListener, OnInit, ViewChild } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Conversion, convert, FileReport } from './converters/convert';
+import { Platform, PLATFORMS } from './workbench/platforms';
 import { LogFilter, navSections, NavSection, partOf, PartRef, toCheckIn, VENDOR_LABEL, countByKind } from './workbench/view-model';
 
 /**
@@ -58,6 +59,9 @@ export class AppComponent implements OnInit {
   /** Files are being dragged over the page. */
   dragging = false;
   show_info = false;
+  /** The platform that the Supported platforms panel shows first. */
+  info_vendor: Platform['vendor'] = 'cisco';
+  readonly platforms = PLATFORMS;
   /** Files that were dropped and could not be read: said once, then cleared. */
   skipped: string[] = [];
 
@@ -102,6 +106,11 @@ export class AppComponent implements OnInit {
   @HostListener('window:keydown.escape')
   onEscape(): void {
     this.show_info = false;
+  }
+
+  openInfo(vendor: Platform['vendor'] = 'cisco'): void {
+    this.info_vendor = vendor;
+    this.show_info = true;
   }
 
   browse(): void {

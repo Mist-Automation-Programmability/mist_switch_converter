@@ -65,8 +65,9 @@
 .start {
   flex: 1;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
+  gap: 48px;
   padding: 48px 24px 72px;
 }
 
@@ -75,13 +76,29 @@
   max-width: 760px;
 }
 
+.start-info {
+  width: 100%;
+  max-width: 1040px;
+}
+
+.start-info h2 {
+  margin: 0 0 12px;
+  font-size: 18px;
+}
+
+.start-info .card .link-button {
+  align-self: flex-start;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
 .start-drop {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 72px 24px;
+  padding: 56px 24px;
   border: 2px dashed var(--control);
   border-radius: 16px;
   background: var(--surface);
