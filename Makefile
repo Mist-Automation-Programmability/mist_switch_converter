@@ -19,3 +19,6 @@ help: ## Show this help message
 docker:
 	docker buildx build --platform linux/amd64 -t tmunzer/mist_switch_converter:latest .
 # docker buildx build --platform linux/amd64,linux/arm64 -t tmunzer/mistmcp:latest .
+
+publish: ## Publish the Docker image
+	docker buildx build --platform linux/amd64 -t tmunzer/mist_switch_converter:latest . --push
