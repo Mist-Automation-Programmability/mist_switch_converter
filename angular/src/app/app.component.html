@@ -10,7 +10,7 @@
     </span>
   </div>
   <div class="actions">
-    <button type="button" class="text-button" [class.pressed]="show_info" (click)="show_info = !show_info">How it works</button>
+    <button type="button" class="text-button" [class.pressed]="show_info" (click)="show_info ? (show_info = false) : openInfo()">Supported platforms</button>
     @if (conversion) {
       <label class="name-field">
         <span>Template name</span>
@@ -25,7 +25,7 @@
 </header>
 
 @if (!conversion) {
-  <!-- Start screen: the drop box and nothing else -->
+  <!-- Start screen: the drop box, then how it works and the supported platforms -->
   <main class="start">
     <div class="start-column">
       <div class="start-drop" [class.dragging]="dragging">
@@ -40,6 +40,39 @@
           <p class="skipped">Not a text file, not read: {{ skipped.join(', ') }}</p>
         }
       </div>
+    </div>
+
+    <section class="start-info" aria-label="How it works">
+      <ol class="steps">
+        <li>
+          <span class="step-number" aria-hidden="true">1</span>
+          <span><strong>Add the files</strong><span class="muted">One text file per switch, of any supported vendor. Each file is read in this browser. You can add more files at any time.</span></span>
+        </li>
+        <li>
+          <span class="step-number" aria-hidden="true">2</span>
+          <span><strong>Check the result</strong><span class="muted">See the template as JSON, what the converter decided, and the lines each part comes from.</span></span>
+        </li>
+        <li>
+          <span class="step-number" aria-hidden="true">3</span>
+          <span><strong>Download the template</strong><span class="muted">One JSON file, to import as a switch template in Mist.</span></span>
+        </li>
+      </ol>
+
+      <h2>Supported platforms, and what to save on the switch</h2>
+      <div class="cards">
+        @for (platform of platforms; track platform.name) {
+          <div class="card">
+            <span class="card-title"><span class="vendor-square" [class]="'vendor-square ' + platform.vendor" aria-hidden="true"></span>{{ platform.name }}</span>
+            @for (command of platform.save; track command) {
+              <code>{{ command }}</code>
+            }
+            <span class="muted small">{{ platform.note }}</span>
+            <button type="button" class="link-button small" (click)="openInfo(platform.vendor)">The commands that become the template</button>
+          </div>
+        }
+      </div>
+      <p class="muted small">Cisco NX-OS is not supported.</p>
+
       @if (disclaimer) {
         <p class="disclaimer">{{ disclaimer }}</p>
       }
@@ -53,7 +86,7 @@
           }
         </div>
       }
-    </div>
+    </section>
   </main>
 } @else {
   <main class="workbench">
@@ -217,5 +250,5 @@
 }
 
 @if (show_info) {
-  <app-how-it-works [githubUrl]="github_url" [dockerUrl]="docker_url" [disclaimer]="disclaimer" (close)="show_info = false"></app-how-it-works>
+  <app-how-it-works [githubUrl]="github_url" [dockerUrl]="docker_url" [vendor]="info_vendor" (close)="show_info = false"></app-how-it-works>
 }
