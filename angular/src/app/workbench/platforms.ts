@@ -25,7 +25,7 @@ export const PLATFORMS: ReadonlyArray<Platform> = [
   {
     vendor: 'juniper',
     name: 'Juniper Junos',
-    save: ['set cli screen-length 0', 'show configuration | display inheritance | display set'],
+    save: ['show configuration | display inheritance | display set | no-more'],
     note: 'Interface ranges name the port profiles.',
   },
   {
