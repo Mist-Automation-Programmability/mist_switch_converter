@@ -15,6 +15,8 @@ const BACKSPACED = /[^\x08]\x08/;
 
 /** A share of NUL characters above this is the sign of a file in UTF-16 that was read as bytes. */
 const UTF16_NUL_SHARE = 0.2;
+/** In UTF-16, the bytes on the side of the high bytes are zero at least this many times more often than the others. */
+const UTF16_NUL_RATIO = 4;
 
 export function cleanText(text: string): string {
   let cleaned = text;
@@ -49,11 +51,15 @@ export function decodeConfigFile(data: ArrayBuffer | Uint8Array): string {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes);
-  // UTF-16 without its byte order mark: every other byte of a text in ASCII is zero.
+  // UTF-16 without its byte order mark: every other byte of a text in ASCII is zero. A character
+  // outside Latin-1 can have its zero on the other side ("00 4E" for U+4E00 in little endian), so the
+  // two sides are compared: the side of the high bytes has many more zeros than the other.
   const sample = bytes.subarray(0, 4096);
   const zeros = (parity: number): number => sample.reduce((count, byte, index) => (byte === 0 && index % 2 === parity ? count + 1 : count), 0);
-  if (sample.length >= 2 && zeros(1) > sample.length * UTF16_NUL_SHARE && zeros(0) === 0) return new TextDecoder('utf-16le').decode(bytes);
-  if (sample.length >= 2 && zeros(0) > sample.length * UTF16_NUL_SHARE && zeros(1) === 0) return new TextDecoder('utf-16be').decode(bytes);
+  const [even, odd] = [zeros(0), zeros(1)];
+  const mostly = (high: number, low: number): boolean => sample.length >= 2 && high > sample.length * UTF16_NUL_SHARE && high > low * UTF16_NUL_RATIO;
+  if (mostly(odd, even)) return new TextDecoder('utf-16le').decode(bytes);
+  if (mostly(even, odd)) return new TextDecoder('utf-16be').decode(bytes);
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {

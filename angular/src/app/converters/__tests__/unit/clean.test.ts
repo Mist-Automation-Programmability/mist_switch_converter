@@ -69,6 +69,20 @@ describe('Decoding of the bytes of a file', () => {
     expect(cleanText(decodeConfigFile(utf16(text, false, false)))).toBe('hostname sw1\ninterface Vlan10\n');
   });
 
+  it('reads UTF-16 without a mark when some characters have no zero byte, or have it on the other side', () => {
+    // U+4E00 is "00 4E" in little endian, U+0100 is "00 01": their zero is where ASCII has its letter.
+    const mixed = 'hostname sw1\ninterface Vlan10\n description \u4e00\u0100 b\u00e2timent \u6771\u4eac\n';
+
+    expect(decodeConfigFile(utf16(mixed, true, false))).toBe(mixed);
+    expect(decodeConfigFile(utf16(mixed, false, false))).toBe(mixed);
+  });
+
+  it('does not take a text in UTF-8 with a few zero bytes for UTF-16', () => {
+    const damaged = bytes(...new TextEncoder().encode('hostname sw1\n'), 0, 0, 0, ...new TextEncoder().encode('interface Vlan10\n'));
+
+    expect(cleanText(decodeConfigFile(damaged))).toBe('hostname sw1\ninterface Vlan10\n');
+  });
+
   it('reads a file in the Windows western encoding when it is not valid UTF-8', () => {
     expect(decodeConfigFile(bytes(0x64, 0xe9, 0x70, 0xf4, 0x74))).toBe('dépôt');
   });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { configuredPorts, convert, convertWith, endpoints, ios, logsOf, missingNetworks, portConfig, switchRule, usageFor, usageOfPort, vlanIds } from './support/harness';
+import { configuredPorts, convert, convertWith, dedent, endpoints, ios, logsOf, missingNetworks, portConfig, switchRule, usageFor, usageOfPort, vlanIds } from './support/harness';
 
 const VLANS = { 1: 'default', 10: 'USERS', 20: 'VOICE', 30: 'PRINTERS', 99: 'MGMT' };
 
@@ -1783,6 +1783,79 @@ describe('Cisco IOS: what the switch does when the file says nothing', () => {
     expect(missingNetworks(result)).toEqual([]);
   });
 
+  it('gives no untagged VLAN to the trunks of a switch that tags its native VLAN', async () => {
+    const trunks = `
+      interface GigabitEthernet1/0/1
+       switchport mode trunk
+      !
+      interface GigabitEthernet1/0/2
+       switchport mode trunk
+       switchport trunk native vlan 99
+       switchport trunk allowed vlan 1,10,99
+      !
+      interface GigabitEthernet1/0/3
+       switchport mode trunk
+       switchport trunk native vlan 99
+       no switchport trunk native vlan tag
+      !
+      interface GigabitEthernet1/0/4
+       switchport mode trunk
+       no switchport trunk native vlan tag
+      !
+    `;
+    const tagged = await convert(ios(`vlan dot1q tag native\n${dedent(trunks)}`));
+    const plain = await convert(ios(trunks));
+
+    // "vlan dot1q tag native": the switch sends VLAN 1 with a tag, and drops the frames without one.
+    expect(usageFor(tagged, 'GigabitEthernet1/0/1')).toMatchObject({ mode: 'trunk', all_networks: true });
+    expect(usageFor(tagged, 'GigabitEthernet1/0/1')).not.toHaveProperty('port_network');
+    // The native VLAN is one more tagged VLAN of the trunk.
+    expect(usageFor(tagged, 'GigabitEthernet1/0/2')).toMatchObject({ mode: 'trunk', networks: ['default', 'vlan10', 'vlan99'] });
+    expect(usageFor(tagged, 'GigabitEthernet1/0/2')).not.toHaveProperty('port_network');
+    // "no switchport trunk native vlan tag" takes one port out of it.
+    expect(usageFor(tagged, 'GigabitEthernet1/0/3').port_network).toBe('vlan99');
+    expect(usageFor(tagged, 'GigabitEthernet1/0/4').port_network).toBe('default');
+    expect(logsOf(tagged, 'info')).toContain('The switch sends the native VLAN of its trunks with a tag: the trunk has no untagged VLAN in the template on GigabitEthernet1/0/2');
+    expect(warningsOf(tagged)).toEqual([]);
+
+    // Without the command of the switch, the trunks keep their native VLAN.
+    expect(usageFor(plain, 'GigabitEthernet1/0/1').port_network).toBe('default');
+    expect(usageFor(plain, 'GigabitEthernet1/0/2').port_network).toBe('vlan99');
+    expect(warningsOf(plain)).toEqual([]);
+  });
+
+  it('gives the template the timers of the first RADIUS server before those of the switch', async () => {
+    const result = await convert(
+      ios(`
+        radius server ISE1
+         address ipv4 10.0.0.80 auth-port 1812 acct-port 1813
+         timeout 8
+         retransmit 2
+        !
+        radius server ISE2
+         address ipv4 10.0.0.81 auth-port 1812 acct-port 1813
+        !
+        radius-server timeout 10
+        radius-server retransmit 5
+      `),
+    );
+    const partly = await convert(
+      ios(`
+        radius server ISE1
+         address ipv4 10.0.0.80 auth-port 1812 acct-port 1813
+         retransmit 2
+        !
+        radius-server timeout 10
+        radius-server retransmit 5
+      `),
+    );
+
+    // On the switch, the timers of a server win over "radius-server timeout" and "radius-server retransmit".
+    expect(result.template.radius_config).toMatchObject({ auth_servers_retries: 2, auth_servers_timeout: 8 });
+    expect(result.template.radius_config.auth_servers.map((server) => server.timeout)).toEqual([8, 10]);
+    expect(partly.template.radius_config).toMatchObject({ auth_servers_retries: 2, auth_servers_timeout: 10 });
+  });
+
   it('counts the Ethernet header in the MTU, as Mist does, and leaves the default out', async () => {
     const result = await convert(
       ios(`
@@ -2085,6 +2158,26 @@ describe('Cisco IOS: values that are not what the switch accepts', () => {
 });
 
 describe('Cisco IOS: scripts that take settings back', () => {
+  it('takes back one setting of storm control with "no", and keeps the others', async () => {
+    const port = (name: string, ...settings: string[]): string => [`interface ${name}`, ' switchport access vlan 10', ' switchport mode access', ' storm-control broadcast level 10.00', ' storm-control multicast level 10.00', ' storm-control action shutdown', ...settings.map((setting) => ` ${setting}`), '!'].join('\n');
+    const result = await convert(
+      ios(
+        [
+          port('GigabitEthernet1/0/1', 'no storm-control broadcast level'),
+          port('GigabitEthernet1/0/2', 'no storm-control action shutdown'),
+          port('GigabitEthernet1/0/3', 'no storm-control action trap'),
+          port('GigabitEthernet1/0/4', 'no storm-control broadcast level 10.00', 'no storm-control multi level', 'no storm-control action shutdown'),
+        ].join('\n'),
+      ),
+    );
+
+    expect(usageFor(result, 'GigabitEthernet1/0/1').storm_control).toEqual({ no_broadcast: true, no_multicast: false, no_registered_multicast: false, no_unknown_unicast: true, percentage: 10, disable_port: true });
+    expect(usageFor(result, 'GigabitEthernet1/0/2').storm_control).toEqual({ no_broadcast: false, no_multicast: false, no_registered_multicast: false, no_unknown_unicast: true, percentage: 10 });
+    expect(usageFor(result, 'GigabitEthernet1/0/3').storm_control).toEqual({ no_broadcast: false, no_multicast: false, no_registered_multicast: false, no_unknown_unicast: true, percentage: 10, disable_port: true });
+    expect(usageFor(result, 'GigabitEthernet1/0/4')).not.toHaveProperty('storm_control');
+    expect(warningsOf(result)).toEqual([]);
+  });
+
   it('converts a trunk whose script does not repeat "switchport mode trunk", with a warning', async () => {
     const result = await convert(
       ios(`

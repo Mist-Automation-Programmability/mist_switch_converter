@@ -55,6 +55,8 @@ interface PortDraft {
   accessVlan?: number;
   voiceVlan?: number;
   nativeVlan?: number;
+  /** "no switchport trunk native vlan tag" gives false: the port sends its native VLAN without a tag, whatever the switch says. */
+  nativeTagged?: boolean;
   /** "switchport trunk allowed vlan": undefined without the command, [] after "none". */
   allowed?: VlanRange[] | 'all';
   removed: VlanRange[];
@@ -105,6 +107,8 @@ interface Context {
   snmp: CiscoSnmp;
   /** "spanning-tree portfast default": access ports are edge ports unless they say otherwise. */
   portfastDefault: boolean;
+  /** "vlan dot1q tag native": every trunk sends its native VLAN with a tag, and drops the frames without one. */
+  nativeTagged: boolean;
   /** "ip dhcp snooping vlan ...". */
   dhcpSnooping: VlanRange[];
   /** "ip dhcp snooping": without it, the list of VLANs does nothing. */
@@ -197,6 +201,13 @@ const portRules = new RuleTable<PortDraft>(
     }),
     rule('no switchport voice vlan ...', (draft) => {
       draft.voiceVlan = undefined;
+    }),
+    // A port tags its native VLAN when the switch does ("vlan dot1q tag native"), unless the port says "no".
+    rule('switchport trunk native vlan tag', (draft) => {
+      draft.nativeTagged = true;
+    }),
+    rule('no switchport trunk native vlan tag', (draft) => {
+      draft.nativeTagged = false;
     }),
     rule('no switchport trunk native vlan ...', (draft) => {
       draft.nativeVlan = undefined;
@@ -416,9 +427,15 @@ const portRules = new RuleTable<PortDraft>(
     rule('no ip dhcp snooping trust', (draft) => {
       draft.port.dhcpTrusted = undefined;
     }),
-    rule('no storm-control ...', (draft) => {
-      draft.storm.clear();
+    // "no" takes back one setting of storm control, and leaves the others.
+    rule('no storm-control action shutdown', (draft) => {
       draft.stormShutdown = false;
+    }),
+    rule('no storm-control <traffic> level ...', (draft, m) => {
+      const traffic = STORM_TRAFFIC.find(([word]) => abbreviates(m.traffic.toLowerCase(), word, 1))?.[1];
+      if (traffic === undefined) return false;
+      draft.storm.delete(traffic);
+      return undefined;
     }),
 
     ignore(
@@ -696,9 +713,9 @@ function finishRadius(context: Context): void {
     if (server.acctPort > 0) addOnce(radius.acct, { host: server.host, port: server.acctPort, timeout }, same);
   }
   if (first === undefined) return;
-  // A template has one pair of timers for its servers: those of the switch, or of its first server.
-  radius.timeout = context.radiusTimeout ?? first.timeout ?? RADIUS_TIMEOUT;
-  radius.retries = context.radiusRetransmit ?? first.retransmit ?? RADIUS_RETRANSMIT;
+  // A template has one pair of timers for its servers: those of the first server, which has its own or those of the switch.
+  radius.timeout = first.timeout ?? context.radiusTimeout ?? RADIUS_TIMEOUT;
+  radius.retries = first.retransmit ?? context.radiusRetransmit ?? RADIUS_RETRANSMIT;
 }
 
 function addTacacs(context: Context, server: TacacsDraft): void {
@@ -734,6 +751,12 @@ const globalRules = new RuleTable<Context>(
     rule('interface <name...>', (context, m, statement) => (/^range\b/i.test(m.name) ? false : readInterface(context, m.name, statement))),
 
     // VLANs
+    rule('vlan dot1q tag native', (context) => {
+      context.nativeTagged = true;
+    }),
+    rule('no vlan dot1q tag native', (context) => {
+      context.nativeTagged = false;
+    }),
     ignore('vlan internal ...', 'vlan dot1q ...', 'vlan configuration ...', 'vlan group ...', 'vlan access-map ...', 'vlan filter ...'),
     rule('vlan <ids>', (context, m, statement) => {
       const ranges = parseVlanList(m.ids);
@@ -1026,7 +1049,14 @@ function finishPort(context: Context, draft: PortDraft, knownVlans: number[]): v
     // Without "switchport trunk native vlan", the native VLAN of a trunk is VLAN 1. Frames without
     // a tag only pass when the trunk allows that VLAN.
     const allowsVlan1 = port.allowedVlans === 'all' || (Array.isArray(draft.allowed) && draft.allowed.some((range) => range.from <= 1) && !draft.removed.some((range) => range.from <= 1));
-    port.nativeVlan = draft.nativeVlan ?? (allowsVlan1 ? 1 : undefined);
+    if (context.nativeTagged && draft.nativeTagged !== false) {
+      // The switch tags the native VLAN too ("vlan dot1q tag native") and drops the frames without a tag:
+      // the trunk has no untagged VLAN. Its native VLAN is one more tagged VLAN, when the trunk allows it.
+      port.nativeVlan = undefined;
+      if (draft.nativeVlan !== undefined) context.report.portNote('info', 'native-vlan-tagged', 'The switch sends the native VLAN of its trunks with a tag: the trunk has no untagged VLAN in the template', draft.line, port.name);
+    } else {
+      port.nativeVlan = draft.nativeVlan ?? (allowsVlan1 ? 1 : undefined);
+    }
   }
 
   const portfast = draft.portfast === undefined ? port.mode === 'access' && context.portfastDefault : draft.portfast === 'trunk' || (draft.portfast === 'access' && port.mode === 'access');
@@ -1067,6 +1097,7 @@ export function extractCiscoIos(file: SourceFile, report: Report): Device {
     drafts: new Map(),
     snmp: newCiscoSnmp(newSnmp(), report),
     portfastDefault: false,
+    nativeTagged: false,
     dhcpSnooping: [],
     dhcpSnoopingEnabled: false,
     dot1xEnabled: false,
