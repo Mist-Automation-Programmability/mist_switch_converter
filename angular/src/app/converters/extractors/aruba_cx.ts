@@ -40,6 +40,23 @@ const RADIUS_TIMEOUT = 5;
 const TACACS_PORT = 49;
 const COA_PORT = 3799;
 const SYSLOG_PORTS: Record<string, number> = { udp: 514, tcp: 1470, tls: 6514 };
+/** "reauth" without "reauth-period": AOS-CX authenticates the clients again every hour. */
+const REAUTH_PERIOD = 3600;
+/**
+ * "mtu" on AOS-CX is the payload of a frame (46 to 9198 bytes, 1500 by default). The MTU of a
+ * Juniper switch, and of a Mist port usage, counts the Ethernet header too (1514 by default).
+ */
+const ETHERNET_HEADER = 14;
+const DEFAULT_MTU = 1500;
+
+/** Words of the banner that an AOS-CX switch has when nobody sets one. "show running-config all" prints it. */
+const FACTORY_BANNER = ['Hewlett Packard Enterprise Development LP', 'RESTRICTED RIGHTS LEGEND'];
+
+/**
+ * Commands of the switch that start like commands of a port. Written outside an interface,
+ * they are not the sign of a file that lost its indentation.
+ */
+const SWITCH_COMMANDS_LIKE_PORT_ONES: string[] = ['apply qos ...', 'qos ...', 'port-access port-security ...', 'power-over-ethernet ...'];
 
 /* ------------------------------------------------------------ what is read */
 
@@ -127,7 +144,7 @@ interface Context {
   radiusTimeout?: number;
   coaEnabled: boolean;
   coaPort?: number;
-  banners: Map<string, string>;
+  banners: Map<string, { text: string; line: number }>;
 }
 
 function newAuthMethod(): AuthMethod {
@@ -188,6 +205,8 @@ const authMethodRules = new RuleTable<AuthMethod>(
     }),
     // Timers and retries: Mist has its own
     ignore('cached-reauth-period <seconds>', 'eapol-timeout <seconds>', 'max-eapol-requests <count>', 'max-retries <count>', 'quiet-period <seconds>', 'discovery-period <seconds>', 'initial-auth-response-timeout <seconds>', 'radius server-group <name>', 'auth-method <method>'),
+    // MACsec keys: "show running-config all" prints the default length on every port
+    ignore('mka cak-length 32'),
   ],
   { otherwise: [ignore('no ...')] },
 );
@@ -265,8 +284,10 @@ const portRules = new RuleTable<PortDraft>(
     // Physical layer
     rule('speed <speed...>', (draft, m) => readSpeed(draft, m.speed.split(' '))),
     rule('mtu <bytes>', (draft, m) => {
-      if (count(m.bytes) === undefined) return false;
-      draft.port.mtu = count(m.bytes);
+      const bytes = count(m.bytes);
+      if (bytes === undefined) return false;
+      // "show running-config all" prints the default on every port: it is the default of Mist too.
+      draft.port.mtu = bytes === DEFAULT_MTU ? undefined : bytes + ETHERNET_HEADER;
       return undefined;
     }),
     rule('no power-over-ethernet', (draft) => {
@@ -343,6 +364,32 @@ const portRules = new RuleTable<PortDraft>(
       'aaa authentication port-access auth-priority ...',
       'port-access onboarding-method ...',
       'port-access allow-flood-traffic ...',
+      // What "show running-config all" prints on every port, with the values a port has by
+      // default. "show running-config" leaves these lines out: there is nothing to convert.
+      'rate-interval 300',
+      'trap link-status',
+      'trap ifmib-link-status',
+      'sflow',
+      'apply qos schedule-profile factory-default',
+      'mvrp registration normal',
+      'mvrp timer join 20',
+      'mvrp timer leave 300',
+      'mvrp timer leaveall 1000',
+      'mvrp timer periodic 100',
+      'dhcpv4-snooping max-bindings 8192',
+      'dhcpv6-snooping max-bindings 8192',
+      'nd-snooping max-bindings 16384',
+      'client device-fingerprint client-limit 256',
+      'ptp neighbor-propagation-delay-threshold 800',
+      'aaa authentication port-access allow-lldp-auth',
+      'aaa authentication port-access allow-lldp-auth mac chassis-mac',
+      'aaa authentication port-access allow-cdp-auth',
+      'aaa authentication port-access radius-override disable',
+      'aaa authentication port-access client-limit multi-domain 1',
+      'aaa authentication port-access cached-critical-role',
+      'port-access security violation action notify',
+      'port-access security violation action shutdown auto-recovery disable',
+      'port-access security violation action shutdown recovery-timer 10',
     ),
   ],
   // "no <command>" turns a setting off: apart from the ones above, that is the state a port usage starts from.
@@ -382,7 +429,8 @@ const vlanBlockRules = new RuleTable<VlanBlock>(
   [
     rule('name <name...>', (block, _m, statement) => {
       // A name belongs to a block that declares one VLAN.
-      if (block.ids.length === 1) vlanOf(block.context, block.ids[0]).name ??= textAfter(statement, 1);
+      // VLAN 1 has the name DEFAULT_VLAN_1 when nobody names it: "show running-config all" prints it.
+      if (block.ids.length === 1 && !(block.ids[0] === 1 && textAfter(statement, 1) === 'DEFAULT_VLAN_1')) vlanOf(block.context, block.ids[0]).name ??= textAfter(statement, 1);
     }),
     rule('description <text...>', (block, _m, statement) => {
       if (block.ids.length === 1) vlanOf(block.context, block.ids[0]).alias ??= textAfter(statement, 1);
@@ -489,9 +537,19 @@ function readInterface(context: Context, name: string, statement: Statement): vo
   // The commands of an interface that is not a switch port have no place in a port usage.
   if (read.kind !== 'physical' && read.kind !== 'lag') return;
   for (const child of statement.children) {
+    if (offSupplicant.matches(child.words) && child.children.every((line) => line.words[0] === 'no')) {
+      offSupplicant.apply(draft, child);
+      continue;
+    }
     if (portRules.apply(draft, child) === 'unknown') draft.unknown.push({ command: keyOf(child.words, PORT_KEYWORDS), line: child.line });
   }
 }
+
+/**
+ * The port as a client of 802.1X, toward the switch above it. "show running-config all" prints it,
+ * turned off, on every port. Mist has no such setting: turned on, it is reported as not converted.
+ */
+const offSupplicant = new RuleTable<PortDraft>([ignore('aaa authentication port-access dot1x supplicant')]);
 
 /**
  * The options of a server line: "radius-server host 10.0.0.80 key ciphertext <key> timeout 5 port 1812 vrf mgmt".
@@ -522,24 +580,25 @@ function addSyslog(context: Context, host: string, words: string[]): void | fals
   return undefined;
 }
 
+function readSnmp(context: Context, table: RuleTable<ArubaSnmp>, statement: Statement): void | false {
+  const outcome = readArubaSnmp(context.snmp, table, statement);
+  if (outcome !== false) context.device.system.snmp = context.snmp.snmp;
+  return outcome;
+}
+
 const globalRules = new RuleTable<Context>(
   [
     rule('hostname <name>', (context, m) => {
       context.device.hostname = m.name;
     }),
     rule('banner <type> ...', (context, m, statement) => {
-      if (statement.body !== undefined) context.banners.set(m.type, statement.body);
+      if (statement.body !== undefined) context.banners.set(m.type, { text: statement.body, line: statement.line });
     }),
 
     // SNMP has its own tables of rules.
-    rule('snmp-server ...', (context, _m, statement) => {
-      context.device.system.snmp = context.snmp.snmp;
-      return readArubaSnmp(context.snmp, arubaSnmpServerRules, statement);
-    }),
-    rule('snmpv3 ...', (context, _m, statement) => {
-      context.device.system.snmp = context.snmp.snmp;
-      return readArubaSnmp(context.snmp, arubaSnmpv3Rules, statement);
-    }),
+    // SNMP is turned on in the template by a command that is converted: "snmp-server trap ..." alone says nothing.
+    rule('snmp-server ...', (context, _m, statement) => readSnmp(context, arubaSnmpServerRules, statement)),
+    rule('snmpv3 ...', (context, _m, statement) => readSnmp(context, arubaSnmpv3Rules, statement)),
 
     // Interfaces. A script can name several ports on one line.
     rule('interface <name...>', (context, m, statement) => {
@@ -715,7 +774,7 @@ function finishPort(context: Context, draft: PortDraft, knownVlans: number[], de
     // In client mode every client authenticates, up to the limit of the port. In device mode the first one opens the port.
     auth.multipleSupplicants = draft.authMode === 'multi-domain' || (draft.authMode !== 'device-mode' && (draft.clientLimit ?? 1) > 1);
     const method = dot1x ? draft.dot1x : draft.macAuth;
-    if (method.reauth) auth.reauthInterval = method.reauthPeriod;
+    if (method.reauth) auth.reauthInterval = method.reauthPeriod ?? REAUTH_PERIOD;
     auth.bypassWhenServerDown = (dot1x && draft.dot1x.cachedReauth) || (macAuth && draft.macAuth.cachedReauth);
     if (draft.criticalRole !== undefined) {
       // The role of the clients that arrive while no RADIUS server answers
@@ -751,6 +810,8 @@ function namedVlans(draft: PortDraft, rangesAsWritten: boolean): number[] {
 
 /* ------------------------------------------------------------- entry point */
 
+const switchCommandLikePortOne = new RuleTable<unknown>([ignore(...SWITCH_COMMANDS_LIKE_PORT_ONES)]);
+
 export function extractArubaCx(file: SourceFile, report: Report): Device {
   // A capture of an AOS-CX terminal has the prompts and the header of a Cisco IOS one.
   const capture = readIosCapture(file.text);
@@ -776,7 +837,8 @@ export function extractArubaCx(file: SourceFile, report: Report): Device {
   for (const statement of readIndentedBlocks(capture.config)) {
     if (statement.separator) continue;
     if (globalRules.apply(context, statement) !== 'unknown') continue;
-    if (portRules.matches(statement.words)) outOfBlock.push(statement.line);
+    // A command with indented lines under it is a block of the switch: the file has its indentation.
+    if (portRules.matches(statement.words) && statement.children.length === 0 && !switchCommandLikePortOne.matches(statement.words)) outOfBlock.push(statement.line);
     else report.notConverted(keyOf(statement.words, GLOBAL_KEYWORDS), statement.line);
   }
   if (outOfBlock.length > 0) {
@@ -786,7 +848,13 @@ export function extractArubaCx(file: SourceFile, report: Report): Device {
   const device = context.device;
   const system = device.system;
   device.hostname ??= capture.promptHostname;
-  system.banner = context.banners.get('motd') ?? context.banners.get('exec');
+  const banner = context.banners.get('motd') ?? context.banners.get('exec');
+  if (banner !== undefined && FACTORY_BANNER.every((words) => banner.text.includes(words))) {
+    report.info('factory-banner', 'The banner is the one HPE gives a switch when nobody sets one: not converted', [banner.line]);
+    report.linesAre([banner.line], 'ignored');
+  } else {
+    system.banner = banner?.text;
+  }
   const sameServer = (a: { host: string; port: number }, b: { host: string; port: number }): boolean => a.host === b.host && a.port === b.port;
   for (const server of context.radius) {
     const timeout = server.timeout ?? context.radiusTimeout ?? RADIUS_TIMEOUT;

@@ -405,6 +405,26 @@ describe('Aruba AOS-CX: access ports and trunks', () => {
     expect(usageFor(openByDefault, '1/1/2').disabled).toBe(true);
   });
 
+  it('counts the Ethernet header in the MTU, as Mist does, and leaves the default MTU out', async () => {
+    const result = await convert(
+      withVlans(`
+      interface 1/1/1
+          no shutdown
+          no routing
+          vlan access 10
+          mtu 1500
+      interface 1/1/2
+          no shutdown
+          no routing
+          vlan access 10
+      `),
+    );
+
+    // AOS-CX counts the payload (1500 by default), Mist the frame without its checksum (1514 by default).
+    expect(usageFor(result, '1/1/1').mtu).toBeUndefined();
+    expect(portConfig(result, 'ge-0/0/0')?.usage).toBe(portConfig(result, 'ge-0/0/1')?.usage);
+  });
+
   it('converts the speed, the duplex, the MTU, PoE and QoS', async () => {
     const result = await convert(
       withVlans(`
@@ -434,7 +454,7 @@ describe('Aruba AOS-CX: access ports and trunks', () => {
       `),
     );
 
-    expect(usageFor(result, '1/1/1')).toMatchObject({ speed: '100m', duplex: 'full', disable_autoneg: true, mtu: 9198, poe_disabled: true, enable_qos: true });
+    expect(usageFor(result, '1/1/1')).toMatchObject({ speed: '100m', duplex: 'full', disable_autoneg: true, mtu: 9212, poe_disabled: true, enable_qos: true });
     expect(usageFor(result, '1/1/2')).toMatchObject({ speed: '1g', duplex: 'auto', disable_autoneg: false, poe_disabled: false, enable_qos: false });
     expect(usageFor(result, '1/1/3')).toMatchObject({ speed: '10g', duplex: 'auto', disable_autoneg: false });
     // Several speeds to advertise have no equivalent: the port stays on auto, and the report says so.
@@ -1016,5 +1036,105 @@ describe('Aruba AOS-CX: SNMP', () => {
 
     expect(logsOf(result, 'info').filter((message) => message.startsWith('Not converted'))).toEqual(['Not converted: "snmp-server trap-source"', 'Not converted: "snmp-server community: view"']);
     expect(JSON.stringify(result)).not.toMatch(/RESTRICTED|n3tmon/i);
+  });
+});
+
+/** A port as "show running-config all" prints it: every setting, the default ones too. */
+const PORT_WITH_DEFAULTS = `
+    no shutdown
+    speed auto
+        ! actual speed auto 10m 100m 1g
+    mtu 1500
+    rate-interval 300
+    trap link-status
+    trap ifmib-link-status
+    no routing
+    vlan access 10
+    sflow
+    mvrp registration normal
+    mvrp timer join 20
+    mvrp timer leave 300
+    mvrp timer leaveall 1000
+    mvrp timer periodic 100
+    aaa authentication port-access allow-lldp-auth mac chassis-mac
+    aaa authentication port-access allow-lldp-auth
+    aaa authentication port-access allow-cdp-auth
+    aaa authentication port-access client-limit multi-domain 1
+    aaa authentication port-access client-limit 1
+    aaa authentication port-access auth-mode client-mode
+    aaa authentication port-access radius-override disable
+    aaa authentication port-access cached-critical-role
+    port-access security violation action notify
+    port-access security violation action shutdown auto-recovery disable
+    port-access security violation action shutdown recovery-timer 10
+    aaa authentication port-access dot1x authenticator
+        no cached-reauth
+        mka cak-length 32
+        max-retries 2
+        no reauth
+        reauth-period 3600
+        no enable
+    aaa authentication port-access dot1x supplicant
+        no macsec
+        no enable
+    aaa authentication port-access mac-auth
+        no reauth
+        reauth-period 3600
+        no enable
+    dhcpv4-snooping max-bindings 8192
+    dhcpv6-snooping max-bindings 8192
+    client device-fingerprint client-limit 256
+    nd-snooping max-bindings 16384
+    port-access port-security
+        no enable
+        client-limit 1
+`;
+
+describe('Aruba AOS-CX: "show running-config all"', () => {
+  const plain = withVlans(`
+  interface 1/1/1
+      no shutdown
+      no routing
+      vlan access 10
+  `);
+
+  it('gives the template of "show running-config": the settings with their default value change nothing', async () => {
+    const all = withVlans(
+      'vlan 1\n    name DEFAULT_VLAN_1',
+      'interface 1/1/1' + PORT_WITH_DEFAULTS,
+      'apply qos queue-profile factory-default schedule-profile factory-default',
+      'aaa authentication port-access cached-critical-role\n    disable\n    cache-timeout 96',
+      'power-over-ethernet threshold 80',
+    );
+    const [fromAll, fromPlain] = await Promise.all([convert(all), convert(plain)]);
+
+    expect(fromAll.template).toEqual(fromPlain.template);
+    expect(logsOf(fromAll, 'warning')).toEqual([]);
+  });
+
+  it('leaves out the banner that HPE gives a switch, and keeps one that somebody wrote', async () => {
+    const factory = await convert(withVlans('banner motd !\n (C) Copyright 2017-2024 Hewlett Packard Enterprise Development LP\n\n   RESTRICTED RIGHTS LEGEND\n Confidential computer software.\n!'));
+    const written = await convert(withVlans('banner motd !\nAuthorized access only.\n!'));
+
+    expect(factory.template.switch_mgmt.cli_banner).toBeUndefined();
+    expect(written.template.switch_mgmt.cli_banner).toBe('Authorized access only.');
+  });
+
+  it('gives a template without SNMP to a file whose only SNMP commands are traps', async () => {
+    const result = await convert(withVlans('snmp-server trap module\nsnmp-server trap link-status ifmib'));
+
+    expect(result.template.snmp_config).toBeUndefined();
+  });
+
+  it('reports a port that authenticates itself to the switch above it (802.1X supplicant)', async () => {
+    const result = await convert(withVlans('interface 1/1/1\n    no shutdown\n    no routing\n    vlan access 10\n    aaa authentication port-access dot1x supplicant\n        enable'));
+
+    expect(logsOf(result, 'warning')).toEqual(['Not converted: "aaa authentication port-access dot1x" on 1/1/1']);
+  });
+
+  it('authenticates again every hour after "reauth" without a period, as AOS-CX does', async () => {
+    const result = await convert(withVlans('interface 1/1/1\n    no shutdown\n    no routing\n    vlan access 10\n    aaa authentication port-access mac-auth\n        reauth\n        enable'));
+
+    expect(usageFor(result, '1/1/1')).toMatchObject({ enable_mac_auth: true, reauth_interval: 3600 });
   });
 });
