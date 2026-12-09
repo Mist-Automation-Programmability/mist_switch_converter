@@ -63,7 +63,7 @@ it('converts the access VLAN and the voice VLAN', async () => {
 - `vlanIds`, `endpoints`, `missingNetworks`, `configuredPorts`, `switchRule`, `logsOf` cover the rest.
 
 Nothing in the converter is random: the same files always give the same template, so
-names such as `printer-0002` are stable.
+names such as `printer_2` are stable.
 
 ## Known defects
 
