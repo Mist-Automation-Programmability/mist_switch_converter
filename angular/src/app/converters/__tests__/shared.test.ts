@@ -55,6 +55,41 @@ describe('File format detection', () => {
     `);
   });
 
+  it('refuses the configuration of a system that it does not know, and says which system it is', async () => {
+    const result = await convert({ name: 'comware.cfg', text: '#\n sysname sw1\n#\ninterface GigabitEthernet1/0/1\n port link-mode bridge\n port access vlan 10\n#\nreturn\n' });
+
+    expect(result.files[0]).toMatchObject({ format: 'Unknown', success_config: false });
+    expect(result.files[0].error_message).toContain('HPE Comware');
+    expect(result.template.switch_matching.rules).toEqual([]);
+    expect(result.template.port_usages).toEqual({});
+  });
+
+  it('converts a file that was saved in UTF-16 and read as UTF-8, or that has the codes of a terminal', async () => {
+    const text = ios(`
+      interface GigabitEthernet1/0/1
+       switchport mode access
+       switchport access vlan 10
+    `);
+    const clean = await convert(text);
+    const utf16 = await convert(`\ufffd\ufffd${[...text].map((char) => `${char}\u0000`).join('')}`);
+    const terminal = await convert(text.replace(/\n/g, '\u001b[K\r\r\n').replace(' switchport access', ' --More-- \r           \r switchport access'));
+
+    expect(clean.files[0]).toMatchObject({ format: 'Cisco', success_config: true });
+    expect(usageFor(clean, 'GigabitEthernet1/0/1').port_network).toBe('vlan10');
+    expect(utf16.template).toEqual(clean.template);
+    expect(terminal.template).toEqual(clean.template);
+  });
+
+  it('converts the Junos commands of a terminal session, with their prompts and their "delete" lines', async () => {
+    const result = await convert(
+      ['[edit]', 'admin@ex1# set system host-name ex1', 'admin@ex1# set vlans USERS vlan-id 10', 'admin@ex1# set vlans OLD vlan-id 99', 'admin@ex1# set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members OLD', 'admin@ex1# delete interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members OLD', 'admin@ex1# set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members USERS', 'admin@ex1# commit'].join('\n'),
+    );
+
+    expect(result.files[0]).toMatchObject({ format: 'Juniper', success_config: true });
+    expect(switchRule(result).name).toBe('ex1');
+    expect(usageFor(result, 'ge-0/0/1').port_network).toBe('users');
+  });
+
   it('keeps converting the other files when one file is not recognised', async () => {
     const result = await convert(
       { name: 'notes.txt', text: 'Switch inventory\n' },

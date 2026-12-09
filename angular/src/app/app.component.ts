@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, ElementRef, HostListener, OnInit, ViewChild } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Conversion, convert, FileReport } from './converters/convert';
+import { cleanText, decodeConfigFile } from './converters/readers/clean';
 import { Platform, PLATFORMS } from './workbench/platforms';
 import { LogFilter, navSections, NavSection, partOf, PartRef, toCheckIn, VENDOR_LABEL, countByKind } from './workbench/view-model';
 
@@ -133,7 +134,7 @@ export class AppComponent implements OnInit {
     this.skipped = dropped.filter((file) => !readable.includes(file)).map((file) => file.name);
     if (readable.length === 0) return;
     this.reading += readable.length;
-    Promise.all(readable.map((file) => file.text().then((text): ConfigFile => ({ name: file.name, text })).catch(() => undefined))).then((read) => {
+    Promise.all(readable.map((file) => file.arrayBuffer().then((bytes): ConfigFile => ({ name: file.name, text: cleanText(decodeConfigFile(bytes)) })).catch(() => undefined))).then((read) => {
       this.reading -= readable.length;
       const added = read.filter((file): file is ConfigFile => file !== undefined);
       for (const file of added) {

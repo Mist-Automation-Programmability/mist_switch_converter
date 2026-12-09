@@ -57,6 +57,41 @@ describe('Detection of the type of file', () => {
     expect(detection.reason).toContain('NX-OS');
   });
 
+  it('recognises Junos commands that were typed in configuration mode, after their prompts', () => {
+    expect(detectFormat(text('[edit]', 'admin@ex1# set system host-name ex1', '[edit]', 'admin@ex1# set vlans USERS vlan-id 10', '{master:0}[edit]', 'admin@ex1# set interfaces ge-0/0/0 unit 0 family ethernet-switching'))).toEqual({ vendor: 'junos' });
+  });
+
+  it.each([
+    ['Cisco IOS-XR', ['!! IOS XR Configuration 7.5.2', 'hostname xr1', 'interface GigabitEthernet0/0/0/0', ' shutdown']],
+    ['Cisco ASA', ['ASA Version 9.16(4)', '!', 'hostname fw1', 'interface GigabitEthernet0/0', ' nameif outside']],
+    ['Arista EOS', ['! Command: show running-config', '! device: sw1 (DCS-7050SX3-48YC8, EOS-4.28.3M)', '!', 'hostname sw1', 'interface Ethernet1', '   switchport mode trunk']],
+    ['ArubaOS-Switch', ['; J9729A Configuration Editor; Created on release #WB.16.10.0016', 'hostname "sw1"', 'vlan 10', '   name "USERS"', '   untagged 1-24', '   exit']],
+    ['ArubaOS-Switch', ['hostname "sw1"', 'interface 1', '   name "Printer"', '   exit', 'vlan 10', '   untagged 1-24', '   tagged 25-26', '   exit']],
+    ['HPE Comware', ['#', ' version 7.1.070, Release 3208P03', '#', ' sysname sw1', '#', 'interface GigabitEthernet1/0/1', ' port link-mode bridge', ' port access vlan 10']],
+    ['HPE Comware', ['interface GigabitEthernet1/0/1', ' port link-type trunk', ' port trunk permit vlan 10 20']],
+    ['Fortinet', ['#config-version=FS124E-7.02-FW-build0419', 'config system global', '    set hostname "sw1"', 'end']],
+    ['Fortinet', ['config system interface', '    edit "mgmt"', '        set snmp-index 1', '    next', 'end', 'config switch interface', '    edit "port1"', '        set native-vlan 10', '    next', 'end']],
+  ])('refuses a %s configuration and names the system', (system, lines) => {
+    const detection = detectFormat(text(...lines));
+
+    expect(detection.vendor).toBeUndefined();
+    expect(detection.reason).toContain(`This is a ${system}`);
+    expect(detection.reason).toContain('are supported');
+  });
+
+  it('refuses a Junos configuration in XML or in JSON and says how to save it', () => {
+    const xml = detectFormat(text('<rpc-reply xmlns:junos="http://xml.juniper.net/junos/21.4R3/junos">', '    <configuration>', '        <system>', '            <host-name>ex1</host-name>', '        </system>', '    </configuration>', '</rpc-reply>'));
+    const json = detectFormat(text('{', '    "configuration" : {', '        "system" : {', '            "host-name" : "ex1"', '        }', '    }', '}'));
+
+    expect(xml).toEqual({ reason: expect.stringContaining('in XML') });
+    expect(xml.reason).toContain('display set');
+    expect(json).toEqual({ reason: expect.stringContaining('in JSON') });
+  });
+
+  it('does not take the "set" lines of another system for Junos', () => {
+    expect(detectFormat(text('edit "port1"', 'set snmp-index 1', 'set security-mode none', 'set system-id 4')).vendor).toBeUndefined();
+  });
+
   it('does not know a file that is not a configuration', () => {
     expect(detectFormat('Switch inventory\nsw1 10.0.0.1\nsw2 10.0.0.2\n')).toEqual({});
     expect(detectFormat('')).toEqual({});

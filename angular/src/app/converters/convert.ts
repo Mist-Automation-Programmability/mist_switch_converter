@@ -18,11 +18,12 @@ import { extractCiscoIos } from './extractors/cisco_ios';
 import { extractJunos } from './extractors/junos';
 import { recordOutcomes } from './extractors/rules';
 import { Device, Diagnostic, SourceFile, Vendor } from './model';
+import { cleanText } from './readers/clean';
 import { numberedLines } from './readers/statement';
 import { Report } from './report';
 import { settingSections } from './sections';
-import { buildTemplate, ConvertedPort } from './template/build';
-import { MistTemplate } from './template/mist';
+import { BuiltTemplate, buildTemplate, ConvertedPort } from './template/build';
+import { emptyTemplate, MistTemplate } from './template/mist';
 import { Origin } from './template/origin';
 import { LineOutcome } from './trace';
 
@@ -118,7 +119,9 @@ function unread(text: string): LineOutcome[] {
   return numberedLines(text).map((): LineOutcome => 'none');
 }
 
-export function convert(files: SourceFile[], options: ConvertOptions = {}): Conversion {
+export function convert(given: SourceFile[], options: ConvertOptions = {}): Conversion {
+  // What the way a file was saved left in it (encoding marks, escape sequences of a terminal) is removed first.
+  const files = given.map((file) => ({ name: file.name, text: cleanText(file.text) }));
   const report = new Report();
   const reports: FileReport[] = [];
   const devices: Device[] = [];
@@ -158,7 +161,21 @@ export function convert(files: SourceFile[], options: ConvertOptions = {}): Conv
     }
   }
 
-  const { template, ports, origins } = buildTemplate(devices, report, options.copyClearTextSecrets === true);
+  let built: BuiltTemplate;
+  try {
+    built = buildTemplate(devices, report, options.copyClearTextSecrets === true);
+  } catch (error) {
+    // A failure here is a bug of the converter. The page still gets a result, and says what happened.
+    const message = 'Error when building the template';
+    report.error('internal-error', `${message}: ${error instanceof Error ? error.message : String(error)}`);
+    built = { template: emptyTemplate(), ports: [], origins: [] };
+    for (const entry of reports) {
+      if (!entry.converted) continue;
+      entry.converted = false;
+      entry.message = message;
+    }
+  }
+  const { template, ports, origins } = built;
 
   // What happened to each line, once the template builder has said which ports it left out
   files.forEach((file, index) => {

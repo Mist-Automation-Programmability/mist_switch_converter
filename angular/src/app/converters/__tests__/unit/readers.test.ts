@@ -168,6 +168,39 @@ describe('Reader: Junos set lines', () => {
     ).toEqual([['interfaces', 'ge-0/0/1', 'description', 'A'], ['interfaces', 'ge-0/0/10', 'disable']]);
   });
 
+  it('turns back on what "activate" names', () => {
+    expect(words(['set interfaces ge-0/0/1 disable', 'deactivate interfaces ge-0/0/1 disable', 'activate interfaces ge-0/0/1 disable'].join('\n'))).toEqual([['interfaces', 'ge-0/0/1', 'disable']]);
+  });
+
+  it('applies the "delete" lines of a script to the lines above them', () => {
+    expect(
+      words(
+        [
+          'set interfaces ge-0/0/1 description A',
+          'set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members [ USERS VOICE ]',
+          'set interfaces ge-0/0/2 description B',
+          'set interfaces ge-0/0/20 description C',
+          'delete interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members VOICE',
+          'delete interfaces ge-0/0/2',
+          'set interfaces ge-0/0/2 description D',
+        ].join('\n'),
+      ),
+    ).toEqual([
+      ['interfaces', 'ge-0/0/1', 'description', 'A'],
+      ['interfaces', 'ge-0/0/1', 'unit', '0', 'family', 'ethernet-switching', 'vlan', 'members', 'USERS'],
+      ['interfaces', 'ge-0/0/20', 'description', 'C'],
+      ['interfaces', 'ge-0/0/2', 'description', 'D'],
+    ]);
+  });
+
+  it('reads the commands that were typed in configuration mode, after their prompts', () => {
+    const statements = readSetLines(['[edit]', 'admin@ex1# set system host-name ex1', '', '{master:0}[edit]', 'admin@ex1.lab# set vlans USERS vlan-id 10', 'admin@ex1# delete vlans OLD', 'admin@ex1# commit'].join('\n'));
+
+    expect(statements.map((statement) => statement.words)).toEqual([['system', 'host-name', 'ex1'], ['vlans', 'USERS', 'vlan-id', '10']]);
+    expect(statements.map((statement) => statement.line)).toEqual([2, 5]);
+    expect(statements[0].text).toBe('set system host-name ex1');
+  });
+
   it('brings in the statements of the applied groups, before the statements of the configuration itself', () => {
     expect(
       words(['set groups COMMON system name-server 10.0.0.53', 'set groups UNUSED system name-server 10.9.9.9', 'set apply-groups COMMON', 'set system host-name ex1'].join('\n')),
