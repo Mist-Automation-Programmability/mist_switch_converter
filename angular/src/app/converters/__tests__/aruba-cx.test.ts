@@ -665,6 +665,13 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
     expect(logsOf(result, 'warning')).toEqual([]);
   });
 
+  it('finds VLAN 1 for a role that names it by its factory name, which is not the name of the network', async () => {
+    const result = await convert(withVlans('vlan 1\n    name DEFAULT_VLAN_1', 'port-access role FALLBACK\n    vlan access name DEFAULT_VLAN_1', port('1/1/1', `${PORT_ACCESS} critical-role FALLBACK`, DOT1X)));
+
+    expect(usageFor(result, '1/1/1')).toMatchObject({ server_fail_network: 'default' });
+    expect(logsOf(result, 'warning')).toEqual([]);
+  });
+
   it('warns about a critical role or a reject role that the file does not have, without naming it', async () => {
     const result = await convert(withVlans(port('1/1/1', `${PORT_ACCESS} critical-role FROM-NAC`, `${PORT_ACCESS} reject-role FROM-NAC`, DOT1X)));
 
@@ -1039,6 +1046,19 @@ describe('Aruba AOS-CX: SNMP', () => {
   });
 });
 
+/** The banner of a switch that nobody gave a banner, as "show running-config all" prints it (its first lines and its last one). */
+const FACTORY_BANNER = `
+
+ (C) Copyright 2017-2024 Hewlett Packard Enterprise Development LP
+
+                      RESTRICTED RIGHTS LEGEND
+ Confidential computer software. Valid license from Hewlett Packard Enterprise
+ Development LP required for possession, use, or copying.
+
+Please register your products now at: https://asp.arubanetworks.com
+
+`;
+
 /** A port as "show running-config all" prints it: every setting, the default ones too. */
 const PORT_WITH_DEFAULTS = `
     no shutdown
@@ -1113,17 +1133,28 @@ describe('Aruba AOS-CX: "show running-config all"', () => {
   });
 
   it('leaves out the banner that HPE gives a switch, and keeps one that somebody wrote', async () => {
-    const factory = await convert(withVlans('banner motd !\n (C) Copyright 2017-2024 Hewlett Packard Enterprise Development LP\n\n   RESTRICTED RIGHTS LEGEND\n Confidential computer software.\n!'));
+    const factory = await convert(withVlans(`banner motd !${FACTORY_BANNER}!`));
     const written = await convert(withVlans('banner motd !\nAuthorized access only.\n!'));
+    const added = await convert(withVlans(`banner motd !${FACTORY_BANNER}Authorized access only.\n!`));
 
     expect(factory.template.switch_mgmt.cli_banner).toBeUndefined();
     expect(written.template.switch_mgmt.cli_banner).toBe('Authorized access only.');
+    // A banner that adds words to the one of HPE was written by somebody
+    expect(added.template.switch_mgmt.cli_banner).toContain('Authorized access only.');
   });
 
-  it('gives a template without SNMP to a file whose only SNMP commands are traps', async () => {
-    const result = await convert(withVlans('snmp-server trap module\nsnmp-server trap link-status ifmib'));
+  it('keeps the banner written for "exec" when the banner of "motd" is the one of HPE', async () => {
+    const result = await convert(withVlans(`banner motd !${FACTORY_BANNER}!`, 'banner exec !\nAuthorized access only.\n!'));
 
-    expect(result.template.snmp_config).toBeUndefined();
+    expect(result.template.switch_mgmt.cli_banner).toBe('Authorized access only.');
+  });
+
+  it('gives a template without SNMP to a file whose only SNMP commands are traps or need no conversion', async () => {
+    const traps = await convert(withVlans('snmp-server trap module\nsnmp-server trap link-status ifmib'));
+    const ignored = await convert(withVlans('snmp-server vrf mgmt\nsnmp-server agent-port 161'));
+
+    expect(traps.template.snmp_config).toBeUndefined();
+    expect(ignored.template.snmp_config).toBeUndefined();
   });
 
   it('reports a port that authenticates itself to the switch above it (802.1X supplicant)', async () => {
