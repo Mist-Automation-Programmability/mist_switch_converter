@@ -33,8 +33,19 @@ function compact<T extends object>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, property]) => property !== undefined && !(Array.isArray(property) && property.length === 0))) as T;
 }
 
+/**
+ * True when the SNMP of a device has something for a template. A file can have lines of SNMP
+ * that give nothing, such as the list of the traps to send without a station to send them to:
+ * they do not turn SNMP on in the template.
+ */
+export function hasSnmp(snmp: Snmp | undefined): snmp is Snmp {
+  if (snmp === undefined) return false;
+  const lists = [snmp.clientLists, snmp.views, snmp.communities, snmp.trapGroups, snmp.users, snmp.securityToGroup, snmp.access, snmp.targets, snmp.targetParameters, snmp.notifies, snmp.notifyFilters];
+  return snmp.location !== undefined || snmp.contact !== undefined || snmp.description !== undefined || snmp.engineIdFromMac || lists.some((list) => list.length > 0);
+}
+
 export function buildSnmp(devices: Device[], report: Report, copyClearTextSecrets: boolean): MistSnmpConfig | undefined {
-  const withSnmp = devices.filter((device) => device.system.snmp !== undefined);
+  const withSnmp = devices.filter((device) => hasSnmp(device.system.snmp));
   const all = withSnmp.map((device) => device.system.snmp as Snmp);
   if (all.length === 0) return undefined;
 

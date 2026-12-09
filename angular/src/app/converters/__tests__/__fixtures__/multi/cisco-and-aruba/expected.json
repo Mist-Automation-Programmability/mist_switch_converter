@@ -205,7 +205,7 @@
           "timeout": 5
         }
       ],
-      "auth_servers_retries": 3,
+      "auth_servers_retries": 1,
       "auth_servers_timeout": 5,
       "coa_enabled": false,
       "coa_port": 3799

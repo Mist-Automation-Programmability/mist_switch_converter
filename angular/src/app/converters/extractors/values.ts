@@ -55,6 +55,18 @@ export function expandVlanRanges(ranges: VlanRange[], known: number[], createSho
   return ids;
 }
 
+/** A whole number between two limits, or undefined: "12", and not "12abc", "1e3" or "-1". */
+export function wholeNumber(text: string | undefined, min: number, max: number): number | undefined {
+  if (text === undefined || !/^\d{1,15}$/.test(text)) return undefined;
+  const value = Number(text);
+  return value >= min && value <= max ? value : undefined;
+}
+
+/** A UDP or TCP port, or undefined. */
+export function portNumber(text: string | undefined): number | undefined {
+  return wholeNumber(text, 1, 65535);
+}
+
 export function isIpv4(text: string): boolean {
   const parts = text.split('.');
   return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
@@ -82,8 +94,12 @@ export function subnetOf(text: string): string | null {
   if (address === undefined || mask === undefined || !isIpv4(address)) return null;
   let length: number;
   if (/^\d{1,2}$/.test(mask) && Number(mask) <= 32 && text.includes('/')) length = Number(mask);
-  else if (isIpv4(mask)) length = toNumber(mask).toString(2).split('1').length - 1;
-  else return null;
+  else if (isIpv4(mask)) {
+    // A mask is ones then zeros. "255.0.255.0" is not a mask: there is no subnet to give.
+    const bits = toNumber(mask).toString(2).padStart(32, '0');
+    if (!/^1*0*$/.test(bits)) return null;
+    length = bits.indexOf('0') < 0 ? 32 : bits.indexOf('0');
+  } else return null;
   const size = 2 ** (32 - length);
   return `${toAddress(Math.floor(toNumber(address) / size) * size)}/${length}`;
 }

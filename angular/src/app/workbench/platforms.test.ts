@@ -20,7 +20,7 @@ describe('platforms', () => {
   it('filters the commands, or keeps a whole block whose name matches', () => {
     const groups = commandGroups('Cisco IOS and IOS-XE');
     const voice = filterGroups(groups, 'VOICE vlan');
-    expect(voice.flatMap((group) => group.commands)).toEqual(['switchport voice vlan <id>']);
+    expect(voice.flatMap((group) => group.commands)).toEqual(['switchport voice vlan <id>', 'no switchport voice vlan ...']);
     const radius = filterGroups(groups, 'radius server');
     expect(radius.find((group) => group.block === 'radius server')?.commands).toEqual(groups.find((group) => group.block === 'radius server')?.commands);
     expect(filterGroups(groups, '  ')).toBe(groups);

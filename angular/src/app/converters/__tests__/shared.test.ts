@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { configuredPorts, convert, convertWith, cx, endpoints, ios, junos, logsOf, missingNetworks, portConfig, switchRule, usageFor, vlanIds } from './support/harness';
+import { configuredPorts, convert, convertWith, cx, endpoints, ios, junos, logsOf, missingNetworks, portConfig, switchRule, usageFor, usageOfPort, vlanIds } from './support/harness';
 
 describe('File format detection', () => {
   it('reports a file that is neither Cisco nor Junos and converts nothing from it', async () => {
@@ -53,6 +53,41 @@ describe('File format detection', () => {
         },
       }
     `);
+  });
+
+  it('refuses the configuration of a system that it does not know, and says which system it is', async () => {
+    const result = await convert({ name: 'comware.cfg', text: '#\n sysname sw1\n#\ninterface GigabitEthernet1/0/1\n port link-mode bridge\n port access vlan 10\n#\nreturn\n' });
+
+    expect(result.files[0]).toMatchObject({ format: 'Unknown', success_config: false });
+    expect(result.files[0].error_message).toContain('HPE Comware');
+    expect(result.template.switch_matching.rules).toEqual([]);
+    expect(result.template.port_usages).toEqual({});
+  });
+
+  it('converts a file that was saved in UTF-16 and read as UTF-8, or that has the codes of a terminal', async () => {
+    const text = ios(`
+      interface GigabitEthernet1/0/1
+       switchport mode access
+       switchport access vlan 10
+    `);
+    const clean = await convert(text);
+    const utf16 = await convert(`\ufffd\ufffd${[...text].map((char) => `${char}\u0000`).join('')}`);
+    const terminal = await convert(text.replace(/\n/g, '\u001b[K\r\r\n').replace(' switchport access', ' --More-- \r           \r switchport access'));
+
+    expect(clean.files[0]).toMatchObject({ format: 'Cisco', success_config: true });
+    expect(usageFor(clean, 'GigabitEthernet1/0/1').port_network).toBe('vlan10');
+    expect(utf16.template).toEqual(clean.template);
+    expect(terminal.template).toEqual(clean.template);
+  });
+
+  it('converts the Junos commands of a terminal session, with their prompts and their "delete" lines', async () => {
+    const result = await convert(
+      ['[edit]', 'admin@ex1# set system host-name ex1', 'admin@ex1# set vlans USERS vlan-id 10', 'admin@ex1# set vlans OLD vlan-id 99', 'admin@ex1# set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members OLD', 'admin@ex1# delete interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members OLD', 'admin@ex1# set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members USERS', 'admin@ex1# commit'].join('\n'),
+    );
+
+    expect(result.files[0]).toMatchObject({ format: 'Juniper', success_config: true });
+    expect(switchRule(result).name).toBe('ex1');
+    expect(usageFor(result, 'ge-0/0/1').port_network).toBe('users');
   });
 
   it('keeps converting the other files when one file is not recognised', async () => {
@@ -303,7 +338,7 @@ describe('Port usages (profiles)', () => {
     expect(usageFor(result, 'GigabitEthernet1/0/2').port_network).toBe('vlan31');
   });
 
-  it('adds a number when nothing short tells two port usages apart', async () => {
+  it('tells apart port usages that only differ by a timer or by the name of a VLAN', async () => {
     const result = await convert(
       ios(`
         interface GigabitEthernet1/0/1
@@ -322,15 +357,60 @@ describe('Port usages (profiles)', () => {
          authentication timer reauthenticate 7200
          dot1x pae authenticator
         !
+        interface GigabitEthernet1/0/3
+         description Phone
+         switchport access vlan 10
+         switchport voice vlan 20
+        !
+        interface GigabitEthernet1/0/4
+         description Phone
+         switchport access vlan 10
+         switchport voice vlan 21
+        !
+        interface GigabitEthernet1/0/5
+         switchport mode trunk
+         switchport trunk native vlan 99
+         switchport trunk allowed vlan 10,20
+        !
+        interface GigabitEthernet1/0/6
+         switchport mode trunk
+         switchport trunk native vlan 99
+         switchport trunk allowed vlan 10,21
+        !
       `),
     );
 
-    const names = Object.keys(result.template.port_usages);
-    expect(names).toHaveLength(2);
-    expect(names[0]).toBe('desk');
-    expect(names[1]).toMatch(/^desk-[0-9a-f]{4}$/);
+    expect(Object.keys(result.template.port_usages)).toEqual(['desk_reauth3600', 'desk_reauth7200', 'phone_vlan20', 'phone_vlan21', 'trunk_2_vlans_vlan10_vlan20', 'trunk_2_vlans_vlan10_vlan21']);
     expect(usageFor(result, 'GigabitEthernet1/0/1').reauth_interval).toBe(3600);
     expect(usageFor(result, 'GigabitEthernet1/0/2').reauth_interval).toBe(7200);
+  });
+
+  it('adds a number when nothing short tells two port usages apart', async () => {
+    const result = await convert(
+      ios(`
+        interface GigabitEthernet1/0/1
+         description Desk
+         switchport access vlan 10
+         storm-control broadcast level 10.00
+         storm-control action shutdown
+        !
+        interface GigabitEthernet1/0/2
+         description Desk
+         switchport access vlan 10
+         storm-control broadcast level 10.00
+        !
+        interface GigabitEthernet1/0/3
+         description Desk
+         switchport access vlan 10
+         storm-control broadcast level 10.00
+         storm-control multicast level 10.00
+        !
+      `),
+    );
+
+    expect(Object.keys(result.template.port_usages)).toEqual(['desk', 'desk_2', 'desk_3']);
+    expect(usageFor(result, 'GigabitEthernet1/0/1').storm_control?.disable_port).toBe(true);
+    expect(usageFor(result, 'GigabitEthernet1/0/3').storm_control?.no_multicast).toBe(false);
   });
 
   it('limits the name of a port usage to 31 characters', async () => {
@@ -586,6 +666,102 @@ describe('Several files in one template', () => {
       ['sw-a.txt', 'VLANs of the file: 10'],
       ['sw-b.txt', 'VLANs of the file: 10, 30'],
     ]);
+  });
+});
+
+describe('What Mist accepts', () => {
+  const port = (hostname: string, vlan = 10): string =>
+    ios(
+      `
+      interface GigabitEthernet1/0/1
+       switchport mode access
+       switchport access vlan ${vlan}
+      `,
+      { hostname },
+    );
+
+  it('puts the rule of a switch before the rule of a switch whose name starts its own', async () => {
+    const result = await convert({ name: 'a.txt', text: port('sw1') }, { name: 'b.txt', text: port('core') }, { name: 'c.txt', text: port('sw10', 20) }, { name: 'd.txt', text: port('sw100', 30) });
+
+    // "sw1" also matches the switches sw10 and sw100: Mist applies the first rule that matches.
+    expect(result.template.switch_matching.rules.map((rule) => rule.name)).toEqual(['sw100', 'sw10', 'sw1', 'core']);
+    expect(logsOf(result, 'info').filter((message) => message.includes('is placed before'))).toHaveLength(2);
+    expect(usageOfPort(result, 'ge-0/0/0', 'sw10').port_network).toBe('vlan20');
+  });
+
+  it('gives a switch rule a name of 32 characters at most, and never the name "default"', async () => {
+    const long = 'building-a-floor-12-wiring-closet-east-sw1';
+    const result = await convert({ name: 'a.txt', text: port(long) }, { name: 'b.txt', text: port('default', 20) }, { name: 'c.txt', text: port(`${long.substring(0, 32)}-b`, 30) });
+    const rules = result.template.switch_matching.rules as unknown as Array<Record<string, string>>;
+
+    expect(rules.map((rule) => rule['name'])).toEqual(['building-a-floor-12-wiring-close', 'switch_default', 'building-a-floor-12-wiring-clo_2']);
+    // The rule still applies to the switches that have the whole hostname.
+    expect(rules[0][`match_name[0:${long.length}]`]).toBe(long);
+    expect(rules[1]['match_name[0:7]']).toBe('default');
+    expect(logsOf(result, 'warning').filter((message) => message.startsWith('The switch rule of'))).toHaveLength(3);
+    expect(result.ports.map((entry) => entry.hostname)).toEqual(rules.map((rule) => rule['name']));
+  });
+
+  it('says once that two captures of one switch configure the same ports', async () => {
+    const capture = ios(`
+      interface GigabitEthernet1/0/1
+       switchport mode access
+       switchport access vlan 10
+      !
+      interface GigabitEthernet1/0/2
+       switchport mode access
+       switchport access vlan 10
+      !
+      interface GigabitEthernet1/0/3
+       switchport mode access
+       switchport access vlan 20
+      !
+    `);
+    const result = await convert({ name: 'monday.txt', text: capture }, { name: 'friday.txt', text: capture.replace('switchport access vlan 20', 'switchport access vlan 30') });
+
+    expect(logsOf(result, 'info')).toContain('monday.txt gives the same settings to the same port: configured once on 2 ports, the first is GigabitEthernet1/0/1');
+    expect(logsOf(result, 'warning').filter((message) => message.includes('left out'))).toEqual(['monday.txt has the hostname "sw1" too and gives other settings to the same port, which keeps them: left out on GigabitEthernet1/0/3']);
+    expect(usageOfPort(result, 'ge-0/0/2').port_network).toBe('vlan20');
+    // The ports of the second file are shown with the usage that they have in the rule.
+    expect(result.ports.filter((entry) => entry.file === 'friday.txt').map((entry) => `${entry.source} ${entry.usage}`)).toEqual(['GigabitEthernet1/0/1 access_vlan10', 'GigabitEthernet1/0/2 access_vlan10']);
+  });
+
+  it('keeps the letters of names that have accents', async () => {
+    const result = await convert(
+      ios(`
+        vlan 10
+         name Invit\u00e9s
+        !
+        interface GigabitEthernet1/0/1
+         description \u00c9tage 2 c\u00f4t\u00e9 cour
+         switchport mode access
+         switchport access vlan 10
+        !
+      `),
+    );
+
+    expect(vlanIds(result)).toEqual({ invites: 10 });
+    expect(Object.keys(result.template.port_usages)).toEqual(['etage_2_cote_cour']);
+  });
+
+  it('does not name a network with a number, which a switch would read as a VLAN id', async () => {
+    const result = await convert(
+      ios(`
+        vlan 300
+         name 30
+        !
+        vlan 40
+         name 40
+        !
+        interface GigabitEthernet1/0/1
+         switchport mode access
+         switchport access vlan 300
+        !
+      `),
+    );
+
+    expect(vlanIds(result)).toEqual({ vlan40: 40, vlan300: 300 });
+    expect(logsOf(result, 'info')).toContain('The name of VLAN 300 is a number ("30"), which a switch would read as a VLAN id: its network is named "vlan300"');
   });
 });
 

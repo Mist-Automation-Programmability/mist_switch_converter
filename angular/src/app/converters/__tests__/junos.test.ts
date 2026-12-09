@@ -1276,3 +1276,147 @@ describe('Junos: SNMP', () => {
     expect(logsOf(result, 'info').filter((message) => message.startsWith('Not converted'))).toEqual(['Not converted: "snmp trap-options"', 'Not converted: "snmp v3 snmp-community"', 'Not converted: "snmp name"']);
   });
 });
+
+/** The warnings of a conversion, without those about the hostname and the VLANs that these short files do not have. */
+const warningsOf = (result: Awaited<ReturnType<typeof convert>>): string[] => logsOf(result, 'warning').filter((message) => !message.startsWith('Unable to retrieve the VLAN list') && !message.startsWith('No hostname in the file'));
+
+describe('Junos: what the switch does when the file says nothing', () => {
+  it('gives the RADIUS servers the timers of Junos: 3 seconds and 3 retries, unless the file says otherwise', async () => {
+    const defaults = await convert(junos('set access radius-server 10.0.0.80 port 1812'));
+    const stated = await convert(
+      junos(`
+        set access radius-server 10.0.0.80 port 1812
+        set access radius-server 10.0.0.80 timeout 10
+        set access radius-server 10.0.0.80 retry 5
+        set access radius-server 10.0.0.81 timeout 20
+      `),
+    );
+    const none = await convert(junos('set system host-name ex1'));
+
+    expect(defaults.template.radius_config).toMatchObject({ auth_servers_retries: 3, auth_servers_timeout: 3 });
+    expect(defaults.template.radius_config.auth_servers[0]).toMatchObject({ host: '10.0.0.80', timeout: 3 });
+    // The template has one pair of timers: those of the first server.
+    expect(stated.template.radius_config).toMatchObject({ auth_servers_retries: 5, auth_servers_timeout: 10 });
+    expect(stated.template.radius_config.auth_servers.map((server) => server.timeout)).toEqual([10, 20]);
+    // Without a server, the template keeps the defaults of Mist.
+    expect(none.template.radius_config).toMatchObject({ auth_servers_retries: 3, auth_servers_timeout: 5 });
+  });
+
+  it('leaves the default MTU out', async () => {
+    const result = await convert(
+      junos(`
+        set interfaces ge-0/0/0 mtu 1514
+        set interfaces ge-0/0/0 unit 0 family ethernet-switching
+        set interfaces ge-0/0/1 mtu 9216
+        set interfaces ge-0/0/1 unit 0 family ethernet-switching
+      `),
+    );
+
+    expect(usageFor(result, 'ge-0/0/0')).not.toHaveProperty('mtu');
+    expect(usageFor(result, 'ge-0/0/1').mtu).toBe(9216);
+  });
+});
+
+describe('Junos: values that are not what the switch accepts', () => {
+  it('does not turn SNMP on for statements that give nothing to a template', async () => {
+    const unknown = await convert(junos('set snmp zzz 1\nset snmp health-monitor interval 300'));
+    const real = await convert(junos('set snmp location "Building A"\nset snmp zzz 1'));
+
+    expect(unknown.template).not.toHaveProperty('snmp_config');
+    expect(real.template.snmp_config).toEqual({ enabled: true, location: 'Building A' });
+  });
+
+  it('reports an MTU, a re-authentication interval or a MAC limit that is not a number, and limits those that are too large', async () => {
+    const result = await convert(
+      junos(`
+        set vlans USERS vlan-id 10
+        set interfaces ge-0/0/0 mtu abc
+        set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members USERS
+        set interfaces ge-0/0/1 mtu 20000
+        set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members USERS
+        set interfaces ge-0/0/2 mtu 100
+        set interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members USERS
+        set protocols dot1x authenticator interface ge-0/0/0 reauthentication abc
+        set protocols dot1x authenticator interface ge-0/0/1 reauthentication 99999999
+        set protocols dot1x authenticator interface ge-0/0/2 reauthentication 3600
+        set switch-options interface ge-0/0/0 interface-mac-limit abc
+        set switch-options interface ge-0/0/1 interface-mac-limit 99999999
+        set switch-options interface ge-0/0/2 interface-mac-limit 5
+      `),
+    );
+
+    expect(usageFor(result, 'ge-0/0/0')).toMatchObject({ port_auth: 'dot1x', mac_limit: 0 });
+    expect(usageFor(result, 'ge-0/0/0')).not.toHaveProperty('mtu');
+    expect(usageFor(result, 'ge-0/0/0')).not.toHaveProperty('reauth_interval');
+    expect(usageFor(result, 'ge-0/0/1')).toMatchObject({ mtu: 9216, reauth_interval: 65535, mac_limit: 16383 });
+    expect(usageFor(result, 'ge-0/0/2')).toMatchObject({ reauth_interval: 3600, mac_limit: 5 });
+    expect(usageFor(result, 'ge-0/0/2')).not.toHaveProperty('mtu');
+    expect(warningsOf(result)).toEqual([
+      'Not converted: "mtu abc" on ge-0/0/0',
+      'Not converted: "dot1x reauthentication" on ge-0/0/0',
+      'An MTU of 20000 is above what Mist accepts: set to 9216 on ge-0/0/1',
+      'A limit of 99999999 MAC addresses is above what Mist accepts: set to 16383 on ge-0/0/1',
+      'A re-authentication every 99999999 seconds is above what Mist accepts: set to 65535 on ge-0/0/1',
+      'An MTU of 100 is under what Mist accepts (256): left out on ge-0/0/2',
+    ]);
+    expect(logsOf(result, 'info')).toContain('Not converted: "switch-options interface"');
+  });
+
+  it('keeps the defaults of a server whose port, protocol or timer is not one', async () => {
+    const result = await convert(
+      junos(`
+        set system syslog host 10.0.0.60 port 70000
+        set system syslog host 10.0.0.61 transport xyz
+        set system syslog host 10.0.0.62 transport tls
+        set system syslog host 10.0.0.62 port 6514
+        set system syslog host other-routing-engine any any
+        set system name-server abc
+        set system name-server 10.0.0.53
+        set system tacplus-server 10.0.0.70 port 99999
+        set access radius-server 10.0.0.80 port 0
+        set access radius-server 10.0.0.80 timeout 99999
+        set access radius-server 10.0.0.80 retry abc
+      `),
+    );
+
+    expect(result.template.remote_syslog.servers.map((server) => `${server.protocol} ${server.host}:${server.port}`)).toEqual(['udp 10.0.0.60:514', 'udp 10.0.0.61:514', 'tcp 10.0.0.62:6514']);
+    expect(result.template.dns_servers).toEqual(['10.0.0.53']);
+    expect(endpoints(result.template.switch_mgmt.tacacs.tacplus_servers)).toEqual(['10.0.0.70:49']);
+    expect(endpoints(result.template.radius_config.auth_servers)).toEqual(['10.0.0.80:1812']);
+    expect(result.template.radius_config).toMatchObject({ auth_servers_retries: 3, auth_servers_timeout: 3 });
+    expect(warningsOf(result)).toEqual(['Syslog over TLS has no equivalent in a template: 10.0.0.62 is set to TCP. Check that the server accepts it, and its port']);
+  });
+
+  it('warns about an access port that has several VLANs', async () => {
+    const result = await convert(
+      junos(`
+        set vlans USERS vlan-id 10
+        set vlans PRINTERS vlan-id 30
+        set interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode access
+        set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ USERS PRINTERS ]
+        set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan members USERS
+      `),
+    );
+
+    expect(usageFor(result, 'ge-0/0/0')).toMatchObject({ mode: 'access', port_network: 'users' });
+    expect(warningsOf(result)).toEqual(['An access port has several VLANs: the first one is kept. Check the port on ge-0/0/0']);
+  });
+
+  it('refuses a link aggregation whose number no Juniper switch has', async () => {
+    const result = await convert(
+      junos(`
+        set interfaces ge-0/0/0 ether-options 802.3ad ae99999
+        set interfaces ae99999 unit 0 family ethernet-switching interface-mode trunk
+        set interfaces ge-0/0/1 ether-options 802.3ad ae200
+        set interfaces ae200 unit 0 family ethernet-switching interface-mode trunk
+      `),
+    );
+
+    expect(configuredPorts(result)).toEqual(['ge-0/0/1']);
+    expect(portConfig(result, 'ge-0/0/1')).toMatchObject({ aggregated: true, ae_idx: 200 });
+    expect(warningsOf(result)).toEqual([
+      'ae99999: its number gives no link aggregation of a Juniper switch, which are numbered from ae0: not converted',
+      'A link aggregation gets a number above ae127, which many Juniper switches do not have: check "ae_idx" against the model of the switch on ae200',
+    ]);
+  });
+});

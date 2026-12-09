@@ -8,6 +8,9 @@
  * The reader cuts the lines into words, drops what Junos itself would not apply
  * (deactivated statements) and brings in the statements of the configuration groups
  * that are applied to the whole configuration. It does not interpret the statements.
+ *
+ * A file can also be what was typed or pasted in configuration mode: its lines then
+ * start with a prompt ("admin@ex1# set ..."), and it can delete what it set before.
  */
 import { numberedLines, Statement } from './statement';
 
@@ -19,6 +22,13 @@ export function splitQuotedWords(text: string): string[] {
     words.push(match[1] !== undefined ? match[1].replace(/\\"/g, '"') : match[2]);
   }
   return words;
+}
+
+/** The prompt of the configuration mode, before a command that was typed: "admin@ex1# ", "{master:0}[edit] admin@ex1# ". */
+const PROMPT = /^(\{[\w:-]+\})?(\[edit[^\]]*\])?\s*[\w.-]+@[\w.-]+[#>]\s*/;
+
+export function withoutPrompt(line: string): string {
+  return line.replace(PROMPT, '');
 }
 
 function startsWith(words: string[], path: string[]): boolean {
@@ -43,16 +53,22 @@ function expandList(words: string[]): string[][] {
  * configuration itself, which Junos prefers, are read after them.
  */
 export function readSetLines(text: string): Statement[] {
-  const statements: Statement[] = [];
-  const deactivated: string[][] = [];
+  let statements: Statement[] = [];
+  let deactivated: string[][] = [];
+  const samePath = (a: string[], b: string[]): boolean => a.length === b.length && startsWith(a, b);
   for (const line of numberedLines(text)) {
-    const content = line.text.trim();
-    if (content.startsWith('set ')) {
-      for (const words of expandList(splitQuotedWords(content).slice(1))) {
-        statements.push({ words, text: content, line: line.line, children: [] });
-      }
-    } else if (content.startsWith('deactivate ')) {
-      deactivated.push(splitQuotedWords(content).slice(1));
+    const content = withoutPrompt(line.text.trim());
+    const [command, ...path] = /^(set|deactivate|activate|delete) /.test(content) ? splitQuotedWords(content) : [];
+    if (command === 'set') {
+      for (const words of expandList(path)) statements.push({ words, text: content, line: line.line, children: [] });
+    } else if (command === 'deactivate') {
+      deactivated.push(path);
+    } else if (command === 'activate') {
+      deactivated = deactivated.filter((other) => !samePath(other, path));
+    } else if (command === 'delete') {
+      // In a script, "delete" removes what the lines above it set.
+      statements = statements.filter((statement) => !startsWith(statement.words, path));
+      deactivated = deactivated.filter((other) => !startsWith(other, path));
     }
   }
   const active = statements.filter((statement) => !deactivated.some((path) => startsWith(statement.words, path)));

@@ -171,6 +171,13 @@ export interface System {
     acct: RadiusServer[];
     /** Port for RADIUS change of authorization, when the device accepts it. */
     coaPort?: number;
+    /**
+     * How many times a request is sent again to a server that does not answer, and how many
+     * seconds the switch waits for an answer. Set when the device has authentication servers:
+     * what the file says, or what the device does when the file says nothing.
+     */
+    retries?: number;
+    timeout?: number;
   };
   tacacs: {
     auth: TacacsServer[];

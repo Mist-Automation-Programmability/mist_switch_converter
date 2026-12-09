@@ -82,9 +82,14 @@ interface Entry {
   naming: string;
 }
 
+/** Letters without their accents: "etage" for "étage". The accents would be lost with their letters. */
+export function withoutAccents(text: string): string {
+  return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
 /** A name with the characters that Mist accepts: lower case letters, digits and "_". */
 function usageName(text: string): string {
-  return text
+  return withoutAccents(text)
     .toLowerCase()
     .replace(/[^a-z0-9_]+/g, '_')
     .replace(/^_+|_+$/g, '')
@@ -96,7 +101,7 @@ function usageName(text: string): string {
 function commonWords(descriptions: string[]): string {
   const counts = new Map<string, number>();
   for (const description of descriptions) {
-    const words = description.toLowerCase().split(/[^a-z0-9.]+/);
+    const words = withoutAccents(description).toLowerCase().split(/[^a-z0-9.]+/);
     for (const word of new Set(words)) {
       if (word !== '' && word !== 'null') counts.set(word, (counts.get(word) ?? 0) + 1);
     }
@@ -157,11 +162,43 @@ const DISTINCTIVE: Array<(usage: MistPortUsage) => string> = [
   (usage) => (usage.persist_mac ? 'sticky' : ''),
   (usage) => (usage.storm_control ? `storm${usage.storm_control.percentage}` : ''),
   (usage) => (usage.allow_dhcpd === undefined ? '' : usage.allow_dhcpd ? 'trusted' : 'untrusted'),
+  (usage) => (usage.allow_multiple_supplicants ? 'multi' : ''),
+  (usage) => (usage.reauth_interval !== undefined ? `reauth${usage.reauth_interval}` : ''),
+  (usage) => (usage.server_fail_network !== undefined ? `fail_${usage.server_fail_network}` : ''),
+  (usage) => (usage.server_reject_network !== undefined ? `reject_${usage.server_reject_network}` : ''),
+  (usage) => (usage.bypass_auth_when_server_down ? 'bypass' : ''),
+  (usage) => (usage.bypass_auth_when_server_down_for_unknown_client ? 'permit' : ''),
 ];
+
+/**
+ * Names of networks that tell port usages apart, when words do not. They are used when the
+ * port usages that have one do not all have the same: "desk_voip" stays "desk_voip" next to
+ * "desk", and two voice VLANs give "desk_voip_voice" and "desk_voip_phones".
+ */
+const DISTINCTIVE_NETWORKS: Array<(usage: MistPortUsage) => string> = [
+  (usage) => (usage.mode === 'trunk' ? '' : (usage.voip_network ?? '')),
+  // The VLANs of trunks that have the same number of them: "trunk_2_vlans_users_voice"
+  (usage) => (usage.mode === 'trunk' && !usage.all_networks && usage.networks.length > 1 ? usage.networks.join('_') : ''),
+  (usage) => usage.guest_network ?? '',
+];
+
+/** The positions of the names that are the same: "printer" at 0 and 3. */
+function positionsByName(names: string[]): Map<string, number[]> {
+  const positions = new Map<string, number[]>();
+  names.forEach((name, index) => {
+    const list = positions.get(name);
+    if (list) list.push(index);
+    else positions.set(name, [index]);
+  });
+  return positions;
+}
 
 /** The words that tell each port usage apart from the others of the list. */
 function distinctiveWords(usages: MistPortUsage[]): string[][] {
-  const differing = DISTINCTIVE.filter((word) => new Set(usages.map(word)).size > 1);
+  const differing = [
+    ...DISTINCTIVE.filter((word) => new Set(usages.map(word)).size > 1),
+    ...DISTINCTIVE_NETWORKS.filter((word) => new Set(usages.map(word).filter((name) => name !== '')).size > 1),
+  ];
   return usages.map((usage) => differing.map((word) => word(usage)).filter((word) => word !== ''));
 }
 
@@ -178,10 +215,12 @@ function withWords(name: string, words: string[]): string {
 /** Names after the settings for the given port usages: the common part, then what tells them apart. */
 function namesFromSettings(usages: MistPortUsage[]): string[] {
   const names = usages.map(nameFromSettings);
-  return usages.map((usage, index) => {
-    const alike = usages.filter((_, other) => names[other] === names[index]);
-    return withWords(names[index], distinctiveWords(alike)[alike.indexOf(usage)]);
-  });
+  const result = [...names];
+  for (const [name, positions] of positionsByName(names)) {
+    const words = distinctiveWords(positions.map((position) => usages[position]));
+    positions.forEach((position, index) => (result[position] = withWords(name, words[index])));
+  }
+  return result;
 }
 
 /**
@@ -190,15 +229,17 @@ function namesFromSettings(usages: MistPortUsage[]): string[] {
  * "desk" and "desk_voip", "camera" and "camera_nopoe".
  */
 function tellApart(names: string[], usages: MistPortUsage[]): string[] {
-  return names.map((name, index) => {
-    const alike = usages.filter((_, other) => names[other] === name);
-    if (name === '' || alike.length === 1) return name;
-    const position = alike.indexOf(usages[index]);
+  const result = [...names];
+  for (const [name, positions] of positionsByName(names)) {
+    if (name === '' || positions.length === 1) continue;
+    const alike = positions.map((position) => usages[position]);
     const settings = alike.map(settingsWords);
     // A word that all of them have says nothing: "access" when all are access ports
-    const telling = settings[position].filter((word) => !settings.every((words) => words.includes(word)));
-    return withWords(name, [...telling, ...distinctiveWords(alike)[position]]);
-  });
+    const shared = new Set(settings[0].filter((word) => settings.every((words) => words.includes(word))));
+    const distinctive = distinctiveWords(alike);
+    positions.forEach((position, index) => (result[position] = withWords(name, [...settings[index].filter((word) => !shared.has(word)), ...distinctive[index]])));
+  }
+  return result;
 }
 
 /** Why a port usage has its name, in a sentence or two. */
@@ -249,8 +290,8 @@ export class PortUsages {
     entries.forEach((entry, index) => {
       const wanted = given[index] || fromSettings[unnamed.indexOf(entry)] || 'profile';
       let name = wanted;
-      // Two usages that would have the same name: the second one gets a number.
-      for (let number = index + 1; used.has(name); number++) name = `${wanted.substring(0, MAX_NAME - 4)}-${number.toString(16).padStart(4, '0')}`;
+      // Two usages that would have the same name: the second one gets a number, "printer_2".
+      for (let number = 2; used.has(name); number++) name = `${wanted.substring(0, MAX_NAME - `_${number}`.length).replace(/_+$/, '')}_${number}`;
       used.add(name);
       entry.name = name;
       entry.naming = namingOf(entry, given[index] !== '', given[index] !== first[index], name !== wanted);

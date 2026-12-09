@@ -50,13 +50,25 @@ What the page shows of a conversion comes from these fields only:
      `show running-config`, commands typed in configuration mode). An AOS-CX terminal
      has the same prompts and the same header.
    - `set_lines.ts`: Junos `display set` lines, with `deactivate` and applied groups.
+     Commands typed in configuration mode are read after their prompt, and `delete`
+     removes what the lines above it set.
+   - `clean.ts`: what the way a file was saved left in it. `cleanText` runs on every
+     file before anything else: byte-order mark, NUL characters of UTF-16 read as
+     UTF-8, doubled carriage returns, escape sequences of a terminal, what a pager
+     wrote over its `--More--`. It never adds or removes a line, so line numbers stay
+     those of the file. `decodeConfigFile` is for the page: it turns the bytes of a
+     file into text (UTF-8, UTF-16 as Windows PowerShell writes it, Windows-1252).
 2. **Extractors** (`extractors/`, one per vendor) say what each command means, in rule
    tables, and fill a vendor-neutral `Device` (`model.ts`): VLANs by id, ports, servers.
 3. **The template builder** (`template/`) is shared by all vendors. It names the
    networks, groups the ports that have the same settings into port usages, names
    them, and writes one switch rule per device.
 
-`detect.ts` tells which extractor reads a file. `report.ts` collects the diagnostics.
+`detect.ts` tells which extractor reads a file. It also names the systems whose
+configuration reads like Cisco IOS and is not (NX-OS, IOS-XR, ASA, Arista EOS,
+ArubaOS-Switch, HPE Comware, FortiOS): converted as IOS, such a file would give a
+template that looks right and is wrong, so it is refused with a reason. `report.ts`
+collects the diagnostics.
 
 ### The names of the port usages
 
@@ -72,8 +84,49 @@ files. `template/port_usages.ts` names it, in this order:
 
 Two port usages that would get the same name get the words that tell them apart,
 and only those: `printer_floor1` and `printer_floor2`, `access_users` and
-`access_users_qos_nopoe`. A number (`desk-0004`) is the last resort, when they
-differ on a setting that has no short word. A name has at most 31 characters.
+`access_users_qos_nopoe`, `desk_reauth3600` and `desk_reauth7200`. A number
+(`desk_2`) is the last resort, when they differ on a setting that has no short word
+or when the words do not fit. A name has at most 31 characters. Accented letters
+keep their letter (`etage` for "étage").
+
+### What the switch does when the file says nothing
+
+A running configuration does not print the defaults of the switch, and they are not
+those of Mist. Where they differ, the extractor writes the default of the switch:
+
+| | Cisco IOS | Junos | Aruba AOS-CX | Mist |
+| --- | --- | --- | --- | --- |
+| Native VLAN of a trunk | VLAN 1, when the trunk allows it | none | VLAN 1, when the trunk allows it | none |
+| MTU | payload: 14 is added, 1500 left out. `system mtu` goes to every port | as Mist, 1514 left out | payload: 14 is added, 1500 left out | 1514 |
+| RADIUS timeout and retries | 5 s, 3 | 3 s, 3 | 5 s, 1 | 5 s, 3 |
+| Re-authentication turned on without an interval | 3600 s | (always has one) | 3600 s | 3600 s |
+
+Two settings only work on the source when a global command turns them on, and a
+template has no such switch:
+
+- **802.1X.** Ports with 802.1X on a switch without `dot1x system-auth-control`
+  (Cisco) or without the global `enable` of `aaa authentication port-access` (Aruba)
+  are converted, with a warning to check: the template turns 802.1X on for them.
+- **DHCP snooping.** `ip dhcp snooping vlan` without `ip dhcp snooping` does nothing
+  on a Cisco switch: it is not converted, with a warning. Turning it on in the
+  template would refuse DHCP servers that the switch accepts today.
+
+### What Mist accepts
+
+`template/limits.ts` has the ranges of the Mist API (from its OpenAPI definition).
+One value outside them makes Mist refuse the whole template, so the builder brings
+it back into the range or leaves it out, with one warning per value and the number of
+ports: MTU 256 to 9216, MAC limit up to 16383, re-authentication 10 to 65535 seconds,
+storm control 0 to 100 %. The extractors refuse what is not a number, or not a port
+(`extractors/values.ts`: `wholeNumber`, `portNumber`), and the server keeps its default.
+Syslog over TLS becomes TCP, with a warning.
+
+Switch rules: Mist gives a switch the first rule that matches the start of its name,
+so the rule of `sw10` is placed before the rule of `sw1`. The name of a rule has 32
+characters at most and is never `default`; the match still uses the whole hostname.
+Two files of one switch share a rule: a port that both configure the same way is
+said once, the ports that differ are listed in one warning and keep the settings of
+the first file.
 
 ### Settings that do not map one to one
 

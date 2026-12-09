@@ -59,6 +59,8 @@ interface Vlan10
  ip address 10.1.10.1 255.255.255.0
 !
 ip dhcp snooping vlan 10,20
+ip dhcp snooping
+dot1x system-auth-control
 ip name-server 10.0.0.53
 radius server ISE
  address ipv4 10.0.0.80 auth-port 1812 acct-port 1813
@@ -162,7 +164,7 @@ describe('Cisco IOS extractor', () => {
   });
 
   it('keeps the SNMP community for the template builder, which replaces it unless the user asks for a copy', () => {
-    expect(device.system.snmp?.communities).toEqual([{ community: 'REDACTED', authorization: 'read-only', line: 59 }]);
+    expect(device.system.snmp?.communities).toEqual([{ community: 'REDACTED', authorization: 'read-only', line: 61 }]);
   });
 });
 
@@ -177,7 +179,7 @@ describe('Junos extractor', () => {
       { id: 20, name: 'VOICE', subnets: [], declared: true, dhcpSnooping: false },
       { id: 30, name: 'PRINTERS', subnets: [], declared: true, dhcpSnooping: false },
     ]);
-    expect(device.system.radius).toEqual({ auth: [{ host: '10.0.0.80', port: 1812, timeout: 5 }], acct: [], coaPort: undefined });
+    expect(device.system.radius).toEqual({ auth: [{ host: '10.0.0.80', port: 1812, timeout: 3 }], acct: [], coaPort: undefined, retries: 3, timeout: 3 });
   });
 
   it('keeps the switch ports: every port of an interface range is a port', () => {
@@ -280,6 +282,8 @@ interface vlan 30
     ip address 10.1.30.1/24
 snmp-server community REDACTED
 ip route 0.0.0.0/0 192.168.1.254
+aaa authentication port-access dot1x authenticator
+    enable
 `;
 
 describe('Aruba AOS-CX extractor', () => {

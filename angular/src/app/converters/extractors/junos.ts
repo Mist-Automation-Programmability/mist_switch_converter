@@ -15,7 +15,7 @@
  * The statements the extractor understands are in the rule tables below. A statement
  * without a rule is reported as not converted.
  */
-import { addOnce, Device, newDevice, newPort, newSnmp, Port, SourceFile, Speed, StormControl, SyslogServer, TacacsServer, Vlan, noteVlanLine } from '../model';
+import { addOnce, Device, newDevice, newPort, newSnmp, Port, Snmp, SourceFile, Speed, StormControl, SyslogServer, TacacsServer, Vlan, noteVlanLine } from '../model';
 import { Report } from '../report';
 import { readSetLines } from '../readers/set_lines';
 import { Statement } from '../readers/statement';
@@ -23,10 +23,17 @@ import { addMissingLags, NOT_A_SWITCH_PORT, referencedVlans } from './common';
 import { expandMember, expandMemberRange, readJunosInterface, wildcardMember } from './junos_interfaces';
 import { junosSnmpRules } from './junos_snmp';
 import { ignore, rule, RulePattern, RuleTable } from './rules';
-import { expandVlanRanges, isVlanId, parseVlanList, subnetOf } from './values';
+import { expandVlanRanges, isIpAddress, isVlanId, parseVlanList, portNumber, subnetOf, wholeNumber } from './values';
 
 const SPEEDS: Speed[] = ['auto', '10m', '100m', '1g', '2.5g', '5g', '10g', '25g', '40g', '100g'];
 const STP_PROTOCOLS = ['rstp', 'mstp', 'vstp', 'stp'];
+/** The MTU of a port that has none: Junos counts the Ethernet header, as Mist does. */
+const DEFAULT_MTU = 1514;
+/** What Junos does for a RADIUS server when the file says nothing: seconds, and requests sent again. */
+const RADIUS_TIMEOUT = 3;
+const RADIUS_RETRY = 3;
+/** Hosts of "system syslog host" that are not servers. */
+const SYSLOG_NOT_A_HOST = ['other-routing-engine', 'scc-master'];
 
 /* ------------------------------------------------------------ what is read */
 
@@ -93,6 +100,7 @@ interface RadiusDraft {
   acctPort?: number;
   coaPort?: number;
   timeout?: number;
+  retry?: number;
 }
 
 interface Context {
@@ -110,6 +118,8 @@ interface Context {
   /** "access profile <name> radius": the servers a profile uses for authentication and accounting. */
   radiusProfiles: Map<string, { auth: string[]; acct: string[] }>;
   dot1xProfile?: string;
+  /** The SNMP of the device. It becomes the SNMP of the device with the first statement that is converted. */
+  snmp?: Snmp;
   syslog: Map<string, SyslogServer>;
   tacacsAuth: Map<string, TacacsServer>;
   tacacsAcct: Map<string, TacacsServer>;
@@ -160,7 +170,10 @@ const interfaceRules = new RuleTable<PortDraft>([
     draft.port.disabled = true;
   }),
   rule('mtu <bytes>', (draft, m) => {
-    draft.port.mtu = number(m.bytes);
+    const mtu = wholeNumber(m.bytes, 1, 65535);
+    if (mtu === undefined) return false;
+    draft.port.mtu = mtu === DEFAULT_MTU ? undefined : mtu;
+    return undefined;
   }),
   rule('speed <speed>', (draft, m) => setSpeed(draft, m.speed)),
   rule('ether-options speed <speed>', (draft, m) => setSpeed(draft, m.speed)),
@@ -284,7 +297,10 @@ const dot1xRules = new RuleTable<PortDraft>([
     draft.serverFailVlan = m.vlan;
   }),
   rule('reauthentication <seconds>', (draft, m) => {
-    draft.port.auth.reauthInterval = number(m.seconds);
+    const seconds = wholeNumber(m.seconds, 1, 1_000_000_000);
+    if (seconds === undefined) return false;
+    draft.port.auth.reauthInterval = seconds;
+    return undefined;
   }),
   ignore('server-fail deny', 'no-reauthentication', 'retries <count>', 'quiet-period <seconds>', 'transmit-period <seconds>', 'supplicant-timeout <seconds>', 'server-timeout <seconds>', 'maximum-requests <count>'),
 ]);
@@ -375,12 +391,12 @@ function radiusOf(context: Context, host: string): RadiusDraft {
 function readRadiusOption(context: Context, host: string, option: string): void {
   const server = radiusOf(context, host);
   const [keyword, value] = option.split(' ');
-  const port = value === undefined ? undefined : number(value);
-  if (port === undefined) return;
-  if (keyword === 'port') server.port = port;
-  else if (keyword === 'accounting-port') server.acctPort = port;
-  else if (keyword === 'dynamic-request-port') server.coaPort = port;
-  else if (keyword === 'timeout') server.timeout = port;
+  // A value that is not one leaves the server with what Junos does by default.
+  if (keyword === 'port') server.port = portNumber(value) ?? server.port;
+  else if (keyword === 'accounting-port') server.acctPort = portNumber(value) ?? server.acctPort;
+  else if (keyword === 'dynamic-request-port') server.coaPort = portNumber(value) ?? server.coaPort;
+  else if (keyword === 'timeout') server.timeout = wholeNumber(value, 1, 1000) ?? server.timeout;
+  else if (keyword === 'retry') server.retry = wholeNumber(value, 1, 100) ?? server.retry;
 }
 
 function profileOf(context: Context, name: string): { auth: string[]; acct: string[] } {
@@ -430,8 +446,11 @@ const globalRules = new RuleTable<Context>([
 
   // SNMP has its own table of rules
   rule('snmp ...', (context, _m, statement) => {
-    const snmp = (context.device.system.snmp ??= newSnmp());
-    return junosSnmpRules.apply(snmp, { ...statement, words: statement.words.slice(1) }) === 'unknown' ? false : undefined;
+    const snmp = (context.snmp ??= newSnmp());
+    const outcome = junosSnmpRules.apply(snmp, { ...statement, words: statement.words.slice(1) });
+    // A statement that is ignored or that has no rule does not make a device an SNMP agent.
+    if (outcome === 'converted') context.device.system.snmp = snmp;
+    return outcome === 'unknown' ? false : undefined;
   }),
 
   // Storm control
@@ -476,7 +495,7 @@ const globalRules = new RuleTable<Context>([
   rule('system host-name <name>', (context, m) => {
     context.device.hostname = m.name;
   }),
-  rule('system name-server <address> ...', (context, m) => addOnce(context.device.system.dnsServers, m.address)),
+  rule('system name-server <address> ...', (context, m) => (isIpAddress(m.address) ? addOnce(context.device.system.dnsServers, m.address) : false)),
   rule('system domain-search <domain>', (context, m) => addOnce(context.device.system.dnsSuffixes, m.domain)),
   rule('system domain-name <domain>', (context, m) => addOnce(context.device.system.dnsSuffixes, m.domain)),
   rule('system ntp server <server> ...', (context, m) => addOnce(context.device.system.ntpServers, m.server)),
@@ -484,11 +503,18 @@ const globalRules = new RuleTable<Context>([
     // "display set" writes the line breaks of the message as \n
     context.device.system.banner = m.text.replace(/\\n/g, '\n');
   }),
+  // "other-routing-engine" sends the logs to the other routing engine of the switch: it is not a server.
+  ...SYSLOG_NOT_A_HOST.map((host) => ignore(`system syslog host ${host} ...`)),
   rule('system syslog host <host> port <port>', (context, m) => {
-    syslogOf(context, m.host).port = number(m.port) ?? 514;
+    const port = portNumber(m.port);
+    if (port === undefined) return false;
+    syslogOf(context, m.host).port = port;
+    return undefined;
   }),
   rule('system syslog host <host> transport <protocol>', (context, m) => {
+    if (!['udp', 'tcp', 'tls'].includes(m.protocol)) return false;
     syslogOf(context, m.host).protocol = m.protocol;
+    return undefined;
   }),
   rule('system syslog host <host> ...', (context, m) => {
     syslogOf(context, m.host);
@@ -496,13 +522,13 @@ const globalRules = new RuleTable<Context>([
 
   // TACACS+ and RADIUS
   rule('system tacplus-server <host> port <port>', (context, m) => {
-    tacacsOf(context.tacacsAuth, m.host).port = number(m.port) ?? 49;
+    tacacsOf(context.tacacsAuth, m.host).port = portNumber(m.port) ?? 49;
   }),
   rule('system tacplus-server <host> ...', (context, m) => {
     tacacsOf(context.tacacsAuth, m.host);
   }),
   rule('system accounting destination tacplus server <host> port <port>', (context, m) => {
-    tacacsOf(context.tacacsAcct, m.host).port = number(m.port) ?? 49;
+    tacacsOf(context.tacacsAcct, m.host).port = portNumber(m.port) ?? 49;
   }),
   rule('system accounting destination tacplus server <host> ...', (context, m) => {
     tacacsOf(context.tacacsAcct, m.host);
@@ -518,11 +544,10 @@ const globalRules = new RuleTable<Context>([
   // Settings of the ports that are written outside "interfaces"
   rule('protocols dot1x authenticator interface <port> ...', (context, m, statement) => {
     const words = statement.words.slice(5);
-    const known = words.length === 0 || dot1xRules.matches(words);
     for (const draft of portsOf(context, m.port, statement)) {
       draft.port.auth.dot1x = true;
-      if (words.length > 0) dot1xRules.apply(draft, { ...statement, words });
-      if (!known) context.report.portSettingNotConverted(`dot1x ${words[0]}`, statement.line, draft.port.name);
+      // A statement without a rule, or with a value that is not one, is reported.
+      if (words.length > 0 && dot1xRules.apply(draft, { ...statement, words }) === 'unknown') context.report.portSettingNotConverted(`dot1x ${words[0]}`, statement.line, draft.port.name);
     }
   }),
   rule('protocols <protocol> interface <port> edge', (context, m, statement) => {
@@ -743,6 +768,8 @@ function finishPort(context: Context, draft: PortDraft): void {
     // An access port has one VLAN. What the port says itself comes before what an interface range says.
     const own = draft.members.filter((member) => !member.fromRange);
     const members = membersOf((own.length > 0 ? own : draft.members).map((member) => member.vlan));
+    // Junos refuses an access port with several VLANs: a file that has one was edited by hand, or is not complete.
+    if (members === 'all' || members.length > 1) context.report.portNote('warning', 'access-several-vlans', 'An access port has several VLANs: the first one is kept. Check the port', draft.line, port.name);
     // Without a VLAN, Junos puts the port in the VLAN named "default".
     port.accessVlan = (members === 'all' ? undefined : members[0]) ?? vlanIdOf(context, 'default') ?? 1;
     port.voiceVlan = resolve(draft.voiceVlan);
@@ -762,7 +789,7 @@ function finishServers(context: Context): void {
   const dot1x = context.dot1xProfile === undefined ? undefined : context.radiusProfiles.get(context.dot1xProfile);
   const profiles = dot1x ? [dot1x] : [...context.radiusProfiles.values()];
   const listed = (kind: 'auth' | 'acct'): string[] => [...new Set(profiles.flatMap((profile) => profile[kind]))];
-  const timeoutOf = (host: string): number => context.radius.get(host)?.timeout ?? 5;
+  const timeoutOf = (host: string): number => context.radius.get(host)?.timeout ?? RADIUS_TIMEOUT;
 
   // Without a list, every server is an authentication server, on port 1812 unless it says otherwise.
   const authHosts = listed('auth').length > 0 ? listed('auth') : [...context.radius.keys()];
@@ -773,6 +800,11 @@ function finishServers(context: Context): void {
   const unused = [...context.radius.keys()].filter((host) => !authHosts.includes(host) && !acctHosts.includes(host));
   if (unused.length > 0) context.report.info('radius-unused', `RADIUS servers that the access profile does not list are left out: ${unused.join(', ')}`);
   system.radius.coaPort = [...context.radius.values()].find((server) => server.coaPort !== undefined)?.coaPort;
+  // A template has one pair of timers for its servers: those of the first authentication server.
+  if (authHosts.length > 0) {
+    system.radius.timeout = timeoutOf(authHosts[0]);
+    system.radius.retries = context.radius.get(authHosts[0])?.retry ?? RADIUS_RETRY;
+  }
 }
 
 /* ------------------------------------------------------------- entry point */

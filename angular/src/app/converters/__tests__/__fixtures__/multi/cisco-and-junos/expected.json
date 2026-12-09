@@ -24,7 +24,7 @@
     "sw-idf-1 GigabitEthernet1/0/2 = user_port_voip_edge",
     "sw-idf-1 GigabitEthernet1/0/3 = printer_edge",
     "sw-idf-1 GigabitEthernet1/0/4 = access_default",
-    "sw-idf-1 TenGigabitEthernet1/1/1 = uplink"
+    "sw-idf-1 TenGigabitEthernet1/1/1 = uplink_native_default"
   ],
   "problems": [
     "warning: Port usage \"uplink\" has the name of a port usage that Mist defines itself: check it, or rename it, before importing the template"
@@ -165,6 +165,24 @@
         "port_network": "default",
         "persist_mac": false,
         "bypass_auth_when_server_down": false
+      },
+      "uplink_native_default": {
+        "all_networks": true,
+        "disable_autoneg": false,
+        "disabled": false,
+        "duplex": "auto",
+        "speed": "auto",
+        "enable_mac_auth": false,
+        "enable_qos": false,
+        "mac_auth_only": false,
+        "mac_limit": 0,
+        "mode": "trunk",
+        "networks": [],
+        "poe_disabled": false,
+        "stp_edge": false,
+        "port_network": "default",
+        "persist_mac": false,
+        "bypass_auth_when_server_down": false
       }
     },
     "radius_config": {
@@ -182,11 +200,11 @@
           "port": "1812",
           "host": "10.0.0.80",
           "secret": "to_be_replaced",
-          "timeout": 5
+          "timeout": 3
         }
       ],
       "auth_servers_retries": 3,
-      "auth_servers_timeout": 5,
+      "auth_servers_timeout": 3,
       "coa_enabled": false,
       "coa_port": 3799
     },
@@ -263,7 +281,7 @@
             },
             "mge-0/1/0": {
               "description": "Uplink",
-              "usage": "uplink"
+              "usage": "uplink_native_default"
             }
           },
           "match_name[0:8]": "sw-idf-1"
