@@ -25,6 +25,8 @@ export const MIST_LIMITS = {
 
 /** Most Juniper switches number their link aggregations from ae0 to ae127. */
 export const USUAL_MAX_AE_INDEX = 127;
+/** No Juniper switch has a link aggregation above this number. */
+export const MAX_AE_INDEX = 4095;
 
 /** Says something about a port. Notes with the same text are written once, with the number of ports. */
 export type PortNote = (code: string, text: string) => void;

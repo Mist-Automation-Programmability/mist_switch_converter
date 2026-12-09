@@ -581,9 +581,11 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
   const PORT_ACCESS = 'aaa authentication port-access';
   const DOT1X = `${PORT_ACCESS} dot1x authenticator\n    enable`;
   const MAC_AUTH = `${PORT_ACCESS} mac-auth\n    enable`;
+  /** The configuration of a switch that turns 802.1X and MAC authentication on, after the ports. */
+  const withAuth = (...parts: string[]): string => withVlans(...parts, DOT1X, MAC_AUTH);
 
   it('converts 802.1X, 802.1X with MAC authentication, and MAC authentication alone', async () => {
-    const result = await convert(withVlans(port('1/1/1', DOT1X), port('1/1/2', DOT1X, MAC_AUTH), port('1/1/3', MAC_AUTH), port('1/1/4')));
+    const result = await convert(withAuth(port('1/1/1', DOT1X), port('1/1/2', DOT1X, MAC_AUTH), port('1/1/3', MAC_AUTH), port('1/1/4')));
 
     expect(usageFor(result, '1/1/1')).toMatchObject({ port_auth: 'dot1x', enable_mac_auth: false, mac_auth_only: false });
     expect(usageFor(result, '1/1/2')).toMatchObject({ port_auth: 'dot1x', enable_mac_auth: true, mac_auth_only: false });
@@ -592,14 +594,14 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
   });
 
   it('a block without "enable" turns nothing on', async () => {
-    const result = await convert(withVlans(port('1/1/1', `${PORT_ACCESS} dot1x authenticator\n    reauth\n    max-retries 1`)));
+    const result = await convert(withAuth(port('1/1/1', `${PORT_ACCESS} dot1x authenticator\n    reauth\n    max-retries 1`)));
 
     expect(usageFor(result, '1/1/1').port_auth).toBeUndefined();
     expect(logsOf(result, 'warning')).toEqual([]);
   });
 
   it('adds none of the optional settings to a port usage that does not need them', async () => {
-    const result = await convert(withVlans(port('1/1/1', DOT1X)));
+    const result = await convert(withAuth(port('1/1/1', DOT1X)));
 
     const usage = usageFor(result, '1/1/1');
     for (const setting of ['allow_multiple_supplicants', 'reauth_interval', 'server_fail_network', 'server_reject_network', 'bypass_auth_when_server_down_for_unknown_client']) expect(usage).not.toHaveProperty(setting);
@@ -608,7 +610,7 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
 
   it('lets several clients authenticate when the limit of the port is above one, except in device mode', async () => {
     const result = await convert(
-      withVlans(port('1/1/1', `${PORT_ACCESS} client-limit 5`, DOT1X), port('1/1/2', `${PORT_ACCESS} client-limit 5`, `${PORT_ACCESS} auth-mode device-mode`, DOT1X), port('1/1/3', `${PORT_ACCESS} auth-mode multi-domain`, DOT1X)),
+      withAuth(port('1/1/1', `${PORT_ACCESS} client-limit 5`, DOT1X), port('1/1/2', `${PORT_ACCESS} client-limit 5`, `${PORT_ACCESS} auth-mode device-mode`, DOT1X), port('1/1/3', `${PORT_ACCESS} auth-mode multi-domain`, DOT1X)),
     );
 
     expect(usageFor(result, '1/1/1').allow_multiple_supplicants).toBe(true);
@@ -618,7 +620,7 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
 
   it('converts "reauth" with its period into reauth_interval', async () => {
     const result = await convert(
-      withVlans(
+      withAuth(
         port('1/1/1', `${PORT_ACCESS} dot1x authenticator\n    reauth\n    reauth-period 14400\n    enable`),
         // Without "reauth", the period is not used.
         port('1/1/2', `${PORT_ACCESS} dot1x authenticator\n    reauth-period 14400\n    enable`),
@@ -630,14 +632,14 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
   });
 
   it('converts "cached-reauth" into bypass_auth_when_server_down', async () => {
-    const result = await convert(withVlans(port('1/1/1', `${PORT_ACCESS} mac-auth\n    cached-reauth\n    cached-reauth-period 86400\n    enable`)));
+    const result = await convert(withAuth(port('1/1/1', `${PORT_ACCESS} mac-auth\n    cached-reauth\n    cached-reauth-period 86400\n    enable`)));
 
     expect(usageFor(result, '1/1/1').bypass_auth_when_server_down).toBe(true);
   });
 
   it('converts the VLAN of the critical role and of the reject role into server_fail_network and server_reject_network', async () => {
     const result = await convert(
-      withVlans(
+      withAuth(
         `
         vlan 666
             name QUARANTINE
@@ -657,7 +659,7 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
   });
 
   it('a critical role without VLAN lets the clients in on the VLAN of the port', async () => {
-    const result = await convert(withVlans('port-access role OPEN\n    reauth-period 600', port('1/1/1', `${PORT_ACCESS} critical-role OPEN`, DOT1X)));
+    const result = await convert(withAuth('port-access role OPEN\n    reauth-period 600', port('1/1/1', `${PORT_ACCESS} critical-role OPEN`, DOT1X)));
 
     const usage = usageFor(result, '1/1/1');
     expect(usage.bypass_auth_when_server_down_for_unknown_client).toBe(true);
@@ -666,14 +668,14 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
   });
 
   it('finds VLAN 1 for a role that names it by its factory name, which is not the name of the network', async () => {
-    const result = await convert(withVlans('vlan 1\n    name DEFAULT_VLAN_1', 'port-access role FALLBACK\n    vlan access name DEFAULT_VLAN_1', port('1/1/1', `${PORT_ACCESS} critical-role FALLBACK`, DOT1X)));
+    const result = await convert(withAuth('vlan 1\n    name DEFAULT_VLAN_1', 'port-access role FALLBACK\n    vlan access name DEFAULT_VLAN_1', port('1/1/1', `${PORT_ACCESS} critical-role FALLBACK`, DOT1X)));
 
     expect(usageFor(result, '1/1/1')).toMatchObject({ server_fail_network: 'default' });
     expect(logsOf(result, 'warning')).toEqual([]);
   });
 
   it('warns about a critical role or a reject role that the file does not have, without naming it', async () => {
-    const result = await convert(withVlans(port('1/1/1', `${PORT_ACCESS} critical-role FROM-NAC`, `${PORT_ACCESS} reject-role FROM-NAC`, DOT1X)));
+    const result = await convert(withAuth(port('1/1/1', `${PORT_ACCESS} critical-role FROM-NAC`, `${PORT_ACCESS} reject-role FROM-NAC`, DOT1X)));
 
     expect(usageFor(result, '1/1/1').bypass_auth_when_server_down_for_unknown_client).toBe(true);
     expect(logsOf(result, 'warning')).toEqual([
@@ -685,7 +687,7 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
 
   it('converts port security into mac_limit and persist_mac', async () => {
     const result = await convert(
-      withVlans(
+      withAuth(
         port('1/1/1', 'port-access port-security\n    enable\n    client-limit 3\n    sticky-learn enable'),
         port('1/1/2', 'port-access port-security\n    enable'),
         // Without "enable", the limit limits nothing, as on the switch.
@@ -699,10 +701,29 @@ describe('Aruba AOS-CX: 802.1X and MAC authentication', () => {
   });
 
   it('reports the line of a nested block that has no rule', async () => {
-    const result = await convert(withVlans(port('1/1/1', `${PORT_ACCESS} dot1x authenticator\n    macsec\n    enable`)));
+    const result = await convert(withAuth(port('1/1/1', `${PORT_ACCESS} dot1x authenticator\n    macsec\n    enable`)));
 
     expect(usageFor(result, '1/1/1').port_auth).toBe('dot1x');
     expect(logsOf(result, 'warning')).toEqual(['Not converted: "dot1x authenticator: macsec" on 1/1/1']);
+  });
+
+  it('warns when ports authenticate their clients and the switch does not turn it on', async () => {
+    const result = await convert(withVlans(port('1/1/1', DOT1X), port('1/1/2', DOT1X, MAC_AUTH), port('1/1/3', MAC_AUTH), `${PORT_ACCESS} mac-auth\n    enable\n    no enable`));
+
+    // The template turns authentication on with the port usages: the user has to know that the switch did not.
+    expect(usageFor(result, '1/1/1').port_auth).toBe('dot1x');
+    expect(logsOf(result, 'warning')).toEqual([
+      '802.1X is configured on 2 ports, and the file does not turn it on for the switch ("aaa authentication port-access dot1x authenticator" with "enable"). The template turns it on for these ports: check that this is what you want',
+      'MAC authentication is configured on 2 ports, and the file does not turn it on for the switch ("aaa authentication port-access mac-auth" with "enable"). The template turns it on for these ports: check that this is what you want',
+    ]);
+  });
+
+  it('applies "no enable", "no reauth" and "no cached-reauth" to the lines above them', async () => {
+    const result = await convert(withAuth(port('1/1/1', `${PORT_ACCESS} dot1x authenticator\n    enable\n    reauth\n    cached-reauth\n    no reauth\n    no cached-reauth`), port('1/1/2', `${PORT_ACCESS} dot1x authenticator\n    enable\n    no enable`)));
+
+    expect(usageFor(result, '1/1/1')).toMatchObject({ port_auth: 'dot1x', bypass_auth_when_server_down: false });
+    expect(usageFor(result, '1/1/1')).not.toHaveProperty('reauth_interval');
+    expect(usageFor(result, '1/1/2').port_auth).toBeUndefined();
   });
 });
 
@@ -829,7 +850,9 @@ describe('Aruba AOS-CX: system settings', () => {
       `),
     );
 
-    expect(result.template.remote_syslog.servers.map((server) => `${server.protocol}://${server.host}:${server.port}`)).toEqual(['udp://10.0.0.60:514', 'tcp://10.0.1.60:1514', 'tcp://10.0.2.60:1470', 'tls://10.0.3.60:6514']);
+    expect(result.template.remote_syslog.servers.map((server) => `${server.protocol}://${server.host}:${server.port}`)).toEqual(['udp://10.0.0.60:514', 'tcp://10.0.1.60:1514', 'tcp://10.0.2.60:1470', 'tcp://10.0.3.60:6514']);
+    // Mist sends logs over UDP or TCP.
+    expect(logsOf(result, 'warning')).toEqual(['Syslog over TLS has no equivalent in a template: 10.0.3.60 is set to TCP. Check that the server accepts it, and its port']);
   });
 
   it('reads the RADIUS servers with their ports and timeouts, and never their keys', async () => {
@@ -1167,5 +1190,128 @@ describe('Aruba AOS-CX: "show running-config all"', () => {
     const result = await convert(withVlans('interface 1/1/1\n    no shutdown\n    no routing\n    vlan access 10\n    aaa authentication port-access mac-auth\n        reauth\n        enable'));
 
     expect(usageFor(result, '1/1/1')).toMatchObject({ enable_mac_auth: true, reauth_interval: 3600 });
+  });
+});
+
+describe('Aruba AOS-CX: what the switch does when the file says nothing', () => {
+  it('gives a trunk the native VLAN 1 when the trunk allows it', async () => {
+    const result = await convert(
+      withVlans(`
+        interface 1/1/1
+            no shutdown
+            no routing
+            vlan trunk allowed all
+        interface 1/1/2
+            no shutdown
+            no routing
+            vlan trunk allowed 1,10,30
+        interface 1/1/3
+            no shutdown
+            no routing
+            vlan trunk allowed 10,30
+        interface 1/1/4
+            no shutdown
+            no routing
+            vlan trunk native 30
+            vlan trunk allowed 10,30
+      `),
+    );
+
+    // Frames without a tag are in VLAN 1 on an AOS-CX trunk. A Mist trunk without port_network drops them.
+    expect(usageFor(result, '1/1/1')).toMatchObject({ mode: 'trunk', all_networks: true, port_network: 'default' });
+    expect(usageFor(result, '1/1/2')).toMatchObject({ mode: 'trunk', port_network: 'default' });
+    // VLAN 1 is not allowed on the trunk: the switch drops the frames without a tag.
+    expect(usageFor(result, '1/1/3')).not.toHaveProperty('port_network');
+    expect(usageFor(result, '1/1/4').port_network).toBe('printers');
+    expect(missingNetworks(result)).toEqual([]);
+  });
+
+  it('gives the RADIUS servers the timers of AOS-CX: 5 seconds and 1 retry, unless the file says otherwise', async () => {
+    const defaults = await convert(withVlans('radius-server host 10.0.0.80 key ciphertext REDACTED'));
+    const global = await convert(withVlans('radius-server host 10.0.0.80 key ciphertext REDACTED\nradius-server timeout 8\nradius-server retries 3'));
+    const own = await convert(withVlans('radius-server host 10.0.0.80 key ciphertext REDACTED timeout 12 retries 0\nradius-server retries 3'));
+
+    // Mist sends a request again three times by default: the switch did it once.
+    expect(defaults.template.radius_config).toMatchObject({ auth_servers_retries: 1, auth_servers_timeout: 5 });
+    expect(global.template.radius_config).toMatchObject({ auth_servers_retries: 3, auth_servers_timeout: 8 });
+    // Junos sends a request at least once more: 0 becomes 1.
+    expect(own.template.radius_config).toMatchObject({ auth_servers_retries: 1, auth_servers_timeout: 12 });
+  });
+});
+
+describe('Aruba AOS-CX: values that are not what the switch accepts', () => {
+  it('reports an MTU or an interval that is not a number, and limits those that Mist does not accept', async () => {
+    const result = await convert(
+      withVlans(`
+        interface 1/1/1
+            no shutdown
+            no routing
+            vlan access 10
+            mtu 99999999
+        interface 1/1/2
+            no shutdown
+            no routing
+            vlan access 10
+            mtu 68
+        interface 1/1/3
+            no shutdown
+            no routing
+            vlan access 10
+            mtu 9210
+            aaa authentication port-access dot1x authenticator
+                enable
+                reauth
+                reauth-period 1
+        aaa authentication port-access dot1x authenticator
+            enable
+      `),
+    );
+
+    expect(usageFor(result, '1/1/1')).not.toHaveProperty('mtu');
+    expect(usageFor(result, '1/1/2')).not.toHaveProperty('mtu');
+    expect(usageFor(result, '1/1/3')).toMatchObject({ mtu: 9216, reauth_interval: 10 });
+    expect(logsOf(result, 'warning')).toEqual([
+      'Not converted: "mtu" on 1/1/1',
+      'An MTU of 82 is under what Mist accepts (256): left out on 1/1/2',
+      'An MTU of 9224 is above what Mist accepts: set to 9216 on 1/1/3',
+      'A re-authentication every 1 seconds is under what Mist accepts: set to 10 on 1/1/3',
+    ]);
+  });
+
+  it('keeps the default port of a server whose port is not one', async () => {
+    const result = await convert(
+      withVlans(`
+        radius-server host 10.0.0.80 key ciphertext REDACTED port 99999 acct-port 0 timeout 99999
+        tacacs-server host 10.0.0.70 key ciphertext REDACTED port 70000
+        logging 10.0.0.60 tcp 70000
+        radius dyn-authorization enable
+        radius dyn-authorization port 99999
+      `),
+    );
+
+    expect(endpoints(result.template.radius_config.auth_servers)).toEqual(['10.0.0.80:1812']);
+    expect(endpoints(result.template.radius_config.acct_servers)).toEqual(['10.0.0.80:1813']);
+    expect(result.template.radius_config).toMatchObject({ auth_servers_timeout: 5, coa_enabled: true, coa_port: 3799 });
+    expect(endpoints(result.template.switch_mgmt.tacacs.tacplus_servers)).toEqual(['10.0.0.70:49']);
+    expect(endpoints(result.template.remote_syslog.servers)).toEqual(['10.0.0.60:1470']);
+  });
+
+  it('warns about a link aggregation whose number many Juniper switches do not have', async () => {
+    const result = await convert(
+      withVlans(`
+        interface lag 200
+            no shutdown
+            no routing
+            vlan trunk native 10
+            vlan trunk allowed all
+            lacp mode active
+        interface 1/1/1
+            no shutdown
+            lag 200
+      `),
+    );
+
+    expect(portConfig(result, 'ge-0/0/0')).toMatchObject({ aggregated: true, ae_idx: 199 });
+    expect(logsOf(result, 'warning')).toEqual(['A link aggregation gets a number above ae127, which many Juniper switches do not have: check "ae_idx" against the model of the switch on lag200']);
   });
 });

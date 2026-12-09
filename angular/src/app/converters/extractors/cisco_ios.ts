@@ -14,7 +14,7 @@ import { expandCiscoInterfaceRange, readCiscoInterface } from './cisco_interface
 import { CiscoSnmp, ciscoSnmpRules, finishCiscoSnmp, isStandardAccessList, newCiscoSnmp, readAccessListBlock, readAccessListEntry } from './cisco_snmp';
 import { addMissingLags, NOT_A_SWITCH_PORT, referencedVlans, stormControlOf, StormTraffic } from './common';
 import { ignore, rule, RulePattern, RuleTable } from './rules';
-import { expandVlanRanges, isIpAddress, isIpv4, isVlanId, parseVlanList, subnetOf, VlanRange } from './values';
+import { expandVlanRanges, isIpAddress, isIpv4, isVlanId, parseVlanList, portNumber, subnetOf, VlanRange, wholeNumber } from './values';
 
 /** FDDI and Token Ring VLANs that every Catalyst has and that no port uses. */
 const LEGACY_VLANS = [1002, 1003, 1004, 1005];
@@ -30,6 +30,16 @@ const STORM_TRAFFIC: Array<[string, StormTraffic]> = [
   ['unicast', 'unicast'],
   ['unknown-unicast', 'unicast'],
 ];
+/** A Cisco switch counts the payload of a frame in its MTU, Mist and Junos count the Ethernet header too. */
+const ETHERNET_HEADER = 14;
+const DEFAULT_MTU = 1500;
+/** What a Cisco switch does when the file says nothing. */
+const REAUTH_PERIOD = 3600;
+const RADIUS_TIMEOUT = 5;
+const RADIUS_RETRANSMIT = 3;
+const MAX_PORT_CHANNEL = 4096;
+/** The names that a Catalyst gives to the VLANs that have none: "VLAN0010" for VLAN 10. */
+const FACTORY_VLAN_NAME = /^VLAN0*(\d+)$/i;
 const SPEEDS: Record<string, Speed> = { '10': '10m', '100': '100m', '1000': '1g', '2500': '2.5g', '5000': '5g', '10000': '10g', '25000': '25g', '40000': '40g', '100000': '100g' };
 
 /* ------------------------------------------------------------ what is read */
@@ -48,15 +58,23 @@ interface PortDraft {
   /** "switchport trunk allowed vlan": undefined without the command, [] after "none". */
   allowed?: VlanRange[] | 'all';
   removed: VlanRange[];
-  /** True or false after "spanning-tree portfast ...", undefined without the command. */
-  portfast?: boolean;
+  /**
+   * After "spanning-tree portfast ...", undefined without the command. "access" is the command
+   * without "trunk": the switch only applies it while the port is an access port.
+   */
+  portfast?: 'access' | 'trunk' | false;
+  /** "speed nonegotiate": the port does not negotiate, whatever its speed. */
+  noNegotiate: boolean;
+  /** The MTU of the port, as the switch counts it. */
+  mtu?: number;
   bpduGuard: boolean;
   dot1x: boolean;
   mab: boolean;
   portSecurity: boolean;
   portSecurityMaximum?: number;
   periodicReauthentication: boolean;
-  reauthenticationTimer?: number;
+  /** Seconds, or "server" when the RADIUS server gives the interval. */
+  reauthenticationTimer?: number | 'server';
   /** "storm-control <traffic> level ...": the level in percent, or undefined when it is in bits or packets per second. */
   storm: Map<StormTraffic, number | undefined>;
   stormShutdown: boolean;
@@ -68,7 +86,9 @@ interface RadiusDraft {
   host?: string;
   authPort: number;
   acctPort: number;
-  timeout: number;
+  /** Undefined when the server has the timers of "radius-server timeout" and "radius-server retransmit". */
+  timeout?: number;
+  retransmit?: number;
 }
 
 interface TacacsDraft {
@@ -87,6 +107,18 @@ interface Context {
   portfastDefault: boolean;
   /** "ip dhcp snooping vlan ...". */
   dhcpSnooping: VlanRange[];
+  /** "ip dhcp snooping": without it, the list of VLANs does nothing. */
+  dhcpSnoopingEnabled: boolean;
+  dhcpSnoopingLine?: number;
+  /** "dot1x system-auth-control": without it, the 802.1X of the ports does nothing. */
+  dot1xEnabled: boolean;
+  /** "system mtu" and "system mtu jumbo": the MTU of the ports that have none of their own. */
+  systemMtu?: number;
+  jumboMtu?: number;
+  /** The RADIUS servers, in the order of the file. Their timers are known once the file is read. */
+  radiusServers: RadiusDraft[];
+  radiusTimeout?: number;
+  radiusRetransmit?: number;
   /** VLANs that have a VLAN interface: they exist on the switch, with or without an address. */
   sviVlans: number[];
   banners: Map<string, string>;
@@ -156,6 +188,29 @@ const portRules = new RuleTable<PortDraft>(
       // "dot1p", "none" and "untagged" are not VLANs
       draft.voiceVlan = vlanId(m.id);
     }),
+    // A script takes back what the lines above it, or the switch, had set.
+    rule('no switchport mode ...', (draft) => {
+      draft.modeCommand = undefined;
+    }),
+    rule('no switchport access vlan ...', (draft) => {
+      draft.accessVlan = undefined;
+    }),
+    rule('no switchport voice vlan ...', (draft) => {
+      draft.voiceVlan = undefined;
+    }),
+    rule('no switchport trunk native vlan ...', (draft) => {
+      draft.nativeVlan = undefined;
+    }),
+    rule('no switchport trunk allowed vlan ...', (draft) => {
+      draft.allowed = undefined;
+      draft.removed = [];
+    }),
+    rule('no description ...', (draft) => {
+      draft.port.description = undefined;
+    }),
+    rule('no channel-group ...', (draft) => {
+      draft.port.lag = undefined;
+    }),
     rule('switchport trunk native vlan <id>', withVlan((draft, id) => (draft.nativeVlan = id))),
     rule('switchport trunk allowed vlan none', (draft) => {
       draft.allowed = [];
@@ -179,15 +234,36 @@ const portRules = new RuleTable<PortDraft>(
       draft.removed = [];
     })),
     rule('channel-group <id> mode <mode>', (draft, m) => {
-      draft.port.lag = { name: `Port-channel${m.id}`, lacp: m.mode.toLowerCase() !== 'on' };
+      const id = wholeNumber(m.id, 1, MAX_PORT_CHANNEL);
+      if (id === undefined) return false;
+      draft.port.lag = { name: `Port-channel${id}`, lacp: m.mode.toLowerCase() !== 'on' };
+      return undefined;
     }),
     rule('channel-group <id>', (draft, m) => {
-      draft.port.lag = { name: `Port-channel${m.id}`, lacp: false };
+      const id = wholeNumber(m.id, 1, MAX_PORT_CHANNEL);
+      if (id === undefined) return false;
+      draft.port.lag = { name: `Port-channel${id}`, lacp: false };
+      return undefined;
     }),
 
     // Physical layer
-    rule('speed <speed...>', (draft, m) => {
-      draft.port.speed = SPEEDS[m.speed] ?? 'auto';
+    rule('speed nonegotiate', (draft) => {
+      draft.noNegotiate = true;
+    }),
+    rule('speed <speed>', (draft, m) => {
+      // "speed auto 10 100" only offers some speeds to the neighbour: it has no rule, and is reported.
+      const speed = m.speed.toLowerCase() === 'auto' ? 'auto' : SPEEDS[m.speed];
+      if (speed === undefined) return false;
+      draft.port.speed = speed;
+      draft.noNegotiate = false;
+      return undefined;
+    }),
+    rule('no speed ...', (draft) => {
+      draft.port.speed = 'auto';
+      draft.noNegotiate = false;
+    }),
+    rule('no duplex ...', (draft) => {
+      draft.port.duplex = 'auto';
     }),
     rule('duplex <duplex>', (draft, m) => {
       const duplex = m.duplex.toLowerCase();
@@ -196,29 +272,37 @@ const portRules = new RuleTable<PortDraft>(
       return undefined;
     }),
     rule('mtu <bytes>', (draft, m) => {
-      if (!/^\d+$/.test(m.bytes)) return false;
-      draft.port.mtu = Number(m.bytes);
+      const mtu = wholeNumber(m.bytes, 1, 65535);
+      if (mtu === undefined) return false;
+      draft.mtu = mtu;
       return undefined;
+    }),
+    rule('no mtu ...', (draft) => {
+      draft.mtu = undefined;
     }),
     rule('power inline never', (draft) => {
       draft.port.poe = false;
+    }),
+    rule('no power inline never', (draft) => {
+      draft.port.poe = true;
     }),
     rule('auto qos ...', (draft) => {
       draft.port.qos = true;
     }),
 
     // Spanning tree
+    // Without "trunk", the switch only applies PortFast while the port is an access port.
     rule('spanning-tree portfast', (draft) => {
-      draft.portfast = true;
+      draft.portfast = 'access';
     }),
     rule('spanning-tree portfast edge', (draft) => {
-      draft.portfast = true;
+      draft.portfast = 'access';
     }),
     rule('spanning-tree portfast trunk', (draft) => {
-      draft.portfast = true;
+      draft.portfast = 'trunk';
     }),
     rule('spanning-tree portfast edge trunk', (draft) => {
-      draft.portfast = true;
+      draft.portfast = 'trunk';
     }),
     rule('spanning-tree portfast disable', (draft) => {
       draft.portfast = false;
@@ -228,6 +312,13 @@ const portRules = new RuleTable<PortDraft>(
     }),
     rule('spanning-tree portfast normal', (draft) => {
       draft.portfast = false;
+    }),
+    // "no spanning-tree portfast" gives the port the default of the switch again.
+    rule('no spanning-tree portfast ...', (draft) => {
+      draft.portfast = undefined;
+    }),
+    rule('no spanning-tree bpduguard ...', (draft) => {
+      draft.bpduGuard = false;
     }),
     // A port with BPDU guard is converted as an edge port: this is the Mist setting that
     // disables a port when it receives a BPDU.
@@ -242,6 +333,12 @@ const portRules = new RuleTable<PortDraft>(
     rule('mab ...', (draft) => {
       draft.mab = true;
     }),
+    rule('no dot1x pae ...', (draft) => {
+      draft.dot1x = false;
+    }),
+    rule('no mab ...', (draft) => {
+      draft.mab = false;
+    }),
     rule('authentication host-mode <mode>', (draft, m) => {
       draft.port.auth.multipleSupplicants = ['multi-auth', 'multi-domain'].includes(m.mode.toLowerCase());
     }),
@@ -251,9 +348,28 @@ const portRules = new RuleTable<PortDraft>(
     rule('authentication periodic', (draft) => {
       draft.periodicReauthentication = true;
     }),
+    rule('no authentication periodic', (draft) => {
+      draft.periodicReauthentication = false;
+    }),
     rule('authentication timer reauthenticate <seconds>', (draft, m) => {
       // "server" leaves the interval to the RADIUS server
-      if (/^\d+$/.test(m.seconds)) draft.reauthenticationTimer = Number(m.seconds);
+      const seconds = m.seconds.toLowerCase() === 'server' ? 'server' : wholeNumber(m.seconds, 1, 1_000_000_000);
+      if (seconds === undefined) return false;
+      draft.reauthenticationTimer = seconds;
+      return undefined;
+    }),
+    // The same two settings, as the releases before "authentication" wrote them
+    rule('dot1x reauthentication', (draft) => {
+      draft.periodicReauthentication = true;
+    }),
+    rule('no dot1x reauthentication', (draft) => {
+      draft.periodicReauthentication = false;
+    }),
+    rule('dot1x timeout reauth-period <seconds>', (draft, m) => {
+      const seconds = m.seconds.toLowerCase() === 'server' ? 'server' : wholeNumber(m.seconds, 1, 1_000_000_000);
+      if (seconds === undefined) return false;
+      draft.reauthenticationTimer = seconds;
+      return undefined;
     }),
     rule('authentication event fail action authorize vlan <id>', withVlan((draft, id) => (draft.port.auth.serverRejectVlan = id))),
     rule('authentication event fail retry <count> action authorize vlan <id>', withVlan((draft, id) => (draft.port.auth.serverRejectVlan = id))),
@@ -266,12 +382,19 @@ const portRules = new RuleTable<PortDraft>(
       draft.portSecurity = true;
     }),
     rule('switchport port-security maximum <count>', (draft, m) => {
-      if (!/^\d+$/.test(m.count)) return false;
-      draft.portSecurityMaximum = Number(m.count);
+      const count = wholeNumber(m.count, 1, 1_000_000_000);
+      if (count === undefined) return false;
+      draft.portSecurityMaximum = count;
       return undefined;
     }),
     rule('switchport port-security mac-address sticky', (draft) => {
       draft.port.persistMac = true;
+    }),
+    rule('no switchport port-security mac-address sticky', (draft) => {
+      draft.port.persistMac = false;
+    }),
+    rule('no switchport port-security', (draft) => {
+      draft.portSecurity = false;
     }),
 
     // Storm control and DHCP snooping
@@ -289,6 +412,13 @@ const portRules = new RuleTable<PortDraft>(
     }),
     rule('ip dhcp snooping trust', (draft) => {
       draft.port.dhcpTrusted = true;
+    }),
+    rule('no ip dhcp snooping trust', (draft) => {
+      draft.port.dhcpTrusted = undefined;
+    }),
+    rule('no storm-control ...', (draft) => {
+      draft.storm.clear();
+      draft.stormShutdown = false;
     }),
 
     ignore(
@@ -356,12 +486,18 @@ const vlanBlockRules = new RuleTable<VlanBlock>(
   [
     rule('name <name...>', (block, _m, statement) => {
       // A name belongs to a block that declares one VLAN.
-      if (block.ids.length === 1) vlanOf(block.context, block.ids[0]).name ??= textAfter(statement, 1);
+      if (block.ids.length === 1 && !isFactoryVlanName(textAfter(statement, 1), block.ids[0])) vlanOf(block.context, block.ids[0]).name ??= textAfter(statement, 1);
     }),
     ignore('exit', 'state ...', 'mtu <bytes>', 'private-vlan ...', 'remote-span', 'media ...'),
   ],
   { ignoreCase: true, abbreviations: true, otherwise: [ignore('no ...')] },
 );
+
+/** True for the name that the switch itself gives to a VLAN without a name: it says nothing more than the id. */
+function isFactoryVlanName(name: string, id: number): boolean {
+  const match = FACTORY_VLAN_NAME.exec(name.trim());
+  return match !== null && Number(match[1]) === id;
+}
 
 interface SviBlock {
   id: number;
@@ -393,23 +529,36 @@ const sviRules = new RuleTable<SviBlock>(
 );
 
 /** "address ipv4 10.0.0.80 auth-port 1812 acct-port 1813": the number after a keyword. */
-function optionAfter(words: string[], keyword: string): number | undefined {
+function optionAfter(words: string[], keyword: string, min = 1, max = 65535): number | undefined {
   const index = words.findIndex((word) => word.toLowerCase() === keyword);
-  const value = index >= 0 ? words[index + 1] : undefined;
-  return value !== undefined && /^\d+$/.test(value) ? Number(value) : undefined;
+  return index >= 0 ? wholeNumber(words[index + 1], min, max) : undefined;
 }
+
+/** Seconds that a Cisco switch waits for a RADIUS server, and how many times it asks again. */
+const radiusTimeoutOf = (text: string | undefined): number | undefined => wholeNumber(text, 1, 1000);
+const radiusRetransmitOf = (text: string | undefined): number | undefined => wholeNumber(text, 0, 100);
 
 const radiusServerRules = new RuleTable<RadiusDraft>(
   [
     rule('address <family> <host> ...', (server, m, statement) => {
       server.host = m.host;
-      server.authPort = optionAfter(statement.words, 'auth-port') ?? server.authPort;
-      server.acctPort = optionAfter(statement.words, 'acct-port') ?? server.acctPort;
+      // Port 0 turns authentication or accounting off for the server.
+      server.authPort = optionAfter(statement.words, 'auth-port', 0) ?? server.authPort;
+      server.acctPort = optionAfter(statement.words, 'acct-port', 0) ?? server.acctPort;
     }),
     rule('timeout <seconds>', (server, m) => {
-      if (/^\d+$/.test(m.seconds)) server.timeout = Number(m.seconds);
+      const seconds = radiusTimeoutOf(m.seconds);
+      if (seconds === undefined) return false;
+      server.timeout = seconds;
+      return undefined;
     }),
-    ignore('exit', 'key ...', 'pac key ...', 'retransmit <count>', 'automate-tester ...', 'non-standard'),
+    rule('retransmit <count>', (server, m) => {
+      const count = radiusRetransmitOf(m.count);
+      if (count === undefined) return false;
+      server.retransmit = count;
+      return undefined;
+    }),
+    ignore('exit', 'key ...', 'pac key ...', 'automate-tester ...', 'non-standard'),
   ],
   { ignoreCase: true, abbreviations: true },
 );
@@ -421,7 +570,10 @@ const tacacsServerRules = new RuleTable<TacacsDraft>(
       server.port = optionAfter(statement.words, 'port') ?? server.port;
     }),
     rule('port <port>', (server, m) => {
-      if (/^\d+$/.test(m.port)) server.port = Number(m.port);
+      const port = portNumber(m.port);
+      if (port === undefined) return false;
+      server.port = port;
+      return undefined;
     }),
     ignore('exit', 'key ...', 'timeout <seconds>', 'single-connection'),
   ],
@@ -435,7 +587,10 @@ interface CoaBlock {
 const dynamicAuthorRules = new RuleTable<CoaBlock>(
   [
     rule('port <port>', (coa, m) => {
-      if (/^\d+$/.test(m.port)) coa.port = Number(m.port);
+      const port = portNumber(m.port);
+      if (port === undefined) return false;
+      coa.port = port;
+      return undefined;
     }),
     ignore('exit', 'client ...', 'server-key ...', 'auth-type ...', 'ignore ...'),
   ],
@@ -461,7 +616,7 @@ function draftOf(context: Context, name: string, statement: Statement): PortDraf
     const port = newPort(read.name, read.kind);
     port.junosName = read.junosName;
     if (read.kind === 'lag' && read.number !== undefined) port.aeIndex = read.number - 1;
-    draft = { port, line: statement.line, switchport: true, removed: [], bpduGuard: false, dot1x: false, mab: false, portSecurity: false, periodicReauthentication: false, storm: new Map(), stormShutdown: false, unknown: [] };
+    draft = { port, line: statement.line, switchport: true, removed: [], noNegotiate: false, bpduGuard: false, dot1x: false, mab: false, portSecurity: false, periodicReauthentication: false, storm: new Map(), stormShutdown: false, unknown: [] };
     context.drafts.set(read.name, draft);
   }
   return draft;
@@ -517,17 +672,33 @@ function addSyslog(context: Context, words: string[]): void | false {
   const host = firstServer(words);
   if (host === undefined || !isIpAddress(host)) return false;
   const transport = words.findIndex((word) => word.toLowerCase() === 'transport');
-  const server = { host, protocol: transport >= 0 ? (words[transport + 1] ?? 'udp').toLowerCase() : 'udp', port: optionAfter(words, 'port') ?? 514 };
+  const protocol = transport >= 0 ? (words[transport + 1] ?? '').toLowerCase() : 'udp';
+  if (!['udp', 'tcp', 'tls'].includes(protocol)) return false;
+  // A port that is not one is left to the default of the protocol.
+  const server = { host, protocol, port: optionAfter(words, 'port') ?? (protocol === 'tls' ? 6514 : 514) };
   addOnce(context.device.system.syslogServers, server, (a, b) => a.host === b.host && a.port === b.port && a.protocol === b.protocol);
   return undefined;
 }
 
-function addRadius(context: Context, server: RadiusDraft): void {
-  if (server.host === undefined) return;
+/** The RADIUS servers of the device, once the timers that the file gives for all of them are known. */
+function finishRadius(context: Context): void {
+  const radius = context.device.system.radius;
   const same = (a: { host: string; port: number }, b: { host: string; port: number }): boolean => a.host === b.host && a.port === b.port;
-  // Port 0 turns authentication or accounting off for the server.
-  if (server.authPort > 0) addOnce(context.device.system.radius.auth, { host: server.host, port: server.authPort, timeout: server.timeout }, same);
-  if (server.acctPort > 0) addOnce(context.device.system.radius.acct, { host: server.host, port: server.acctPort, timeout: server.timeout }, same);
+  let first: RadiusDraft | undefined;
+  for (const server of context.radiusServers) {
+    if (server.host === undefined) continue;
+    const timeout = server.timeout ?? context.radiusTimeout ?? RADIUS_TIMEOUT;
+    // Port 0 turns authentication or accounting off for the server.
+    if (server.authPort > 0) {
+      addOnce(radius.auth, { host: server.host, port: server.authPort, timeout }, same);
+      first ??= server;
+    }
+    if (server.acctPort > 0) addOnce(radius.acct, { host: server.host, port: server.acctPort, timeout }, same);
+  }
+  if (first === undefined) return;
+  // A template has one pair of timers for its servers: those of the switch, or of its first server.
+  radius.timeout = context.radiusTimeout ?? first.timeout ?? RADIUS_TIMEOUT;
+  radius.retries = context.radiusRetransmit ?? first.retransmit ?? RADIUS_RETRANSMIT;
 }
 
 function addTacacs(context: Context, server: TacacsDraft): void {
@@ -545,8 +716,10 @@ const globalRules = new RuleTable<Context>(
 
     // SNMP has its own table of rules. The standard access lists say who may use a community.
     rule('snmp-server ...', (context, _m, statement) => {
-      context.device.system.snmp = context.snmp.snmp;
-      return ciscoSnmpRules.apply(context.snmp, { ...statement, words: statement.words.slice(1) }) === 'unknown' ? false : undefined;
+      const outcome = ciscoSnmpRules.apply(context.snmp, { ...statement, words: statement.words.slice(1) });
+      // A line that is ignored or that has no rule does not make a device an SNMP agent.
+      if (outcome === 'converted') context.device.system.snmp = context.snmp.snmp;
+      return outcome === 'unknown' ? false : undefined;
     }),
     rule('access-list <id> ...', (context, m, statement) => (isStandardAccessList(m.id) ? readAccessListEntry(context.snmp, m.id, statement.words.slice(2)) : false)),
     rule('ip access-list standard <name>', (context, m, statement) => readAccessListBlock(context.snmp, m.name, statement)),
@@ -573,10 +746,36 @@ const globalRules = new RuleTable<Context>(
       readBlock(context, vlanBlockRules, { ids, context }, statement);
       return undefined;
     }),
-    rule('ip dhcp snooping vlan <list>', (context, m) => {
+    rule('ip dhcp snooping vlan <list>', (context, m, statement) => {
       const ranges = parseVlanList(m.list);
       if (!ranges) return false;
       context.dhcpSnooping.push(...ranges);
+      context.dhcpSnoopingLine ??= statement.line;
+      return undefined;
+    }),
+    rule('ip dhcp snooping', (context) => {
+      context.dhcpSnoopingEnabled = true;
+    }),
+    rule('no ip dhcp snooping', (context) => {
+      context.dhcpSnoopingEnabled = false;
+    }),
+    rule('dot1x system-auth-control', (context) => {
+      context.dot1xEnabled = true;
+    }),
+
+    // The MTU of the ports that have none of their own. Older switches have one for the
+    // FastEthernet ports and one, "jumbo", for the faster ones.
+    rule('system mtu jumbo <bytes>', (context, m) => {
+      const mtu = wholeNumber(m.bytes, 1, 65535);
+      if (mtu === undefined) return false;
+      context.jumboMtu = mtu;
+      return undefined;
+    }),
+    ignore('system mtu routing <bytes>'),
+    rule('system mtu <bytes>', (context, m) => {
+      const mtu = wholeNumber(m.bytes, 1, 65535);
+      if (mtu === undefined) return false;
+      context.systemMtu = mtu;
       return undefined;
     }),
 
@@ -609,13 +808,32 @@ const globalRules = new RuleTable<Context>(
 
     // RADIUS and TACACS+
     rule('radius server <name>', (context, _m, statement) => {
-      const server: RadiusDraft = { authPort: 1812, acctPort: 1813, timeout: 5 };
+      const server: RadiusDraft = { authPort: 1812, acctPort: 1813 };
       readBlock(context, radiusServerRules, server, statement);
-      addRadius(context, server);
+      context.radiusServers.push(server);
     }),
     // The older form, on one line. Its default ports are the ones RADIUS had before 1812 and 1813.
     rule('radius-server host <host> ...', (context, m, statement) => {
-      addRadius(context, { host: m.host, authPort: optionAfter(statement.words, 'auth-port') ?? 1645, acctPort: optionAfter(statement.words, 'acct-port') ?? 1646, timeout: optionAfter(statement.words, 'timeout') ?? 5 });
+      context.radiusServers.push({
+        host: m.host,
+        authPort: optionAfter(statement.words, 'auth-port', 0) ?? 1645,
+        acctPort: optionAfter(statement.words, 'acct-port', 0) ?? 1646,
+        timeout: optionAfter(statement.words, 'timeout', 1, 1000),
+        retransmit: optionAfter(statement.words, 'retransmit', 0, 100),
+      });
+    }),
+    // The timers of the servers that have none of their own
+    rule('radius-server timeout <seconds>', (context, m) => {
+      const seconds = radiusTimeoutOf(m.seconds);
+      if (seconds === undefined) return false;
+      context.radiusTimeout = seconds;
+      return undefined;
+    }),
+    rule('radius-server retransmit <count>', (context, m) => {
+      const count = radiusRetransmitOf(m.count);
+      if (count === undefined) return false;
+      context.radiusRetransmit = count;
+      return undefined;
     }),
     rule('tacacs server <name>', (context, _m, statement) => {
       const server: TacacsDraft = { port: 49 };
@@ -674,7 +892,6 @@ const globalRules = new RuleTable<Context>(
       'crypto pki ...',
       'aaa new-model',
       'aaa session-id ...',
-      'dot1x system-auth-control',
       'ip http ...',
       'ip ssh ...',
       'ip scp ...',
@@ -687,7 +904,6 @@ const globalRules = new RuleTable<Context>(
       'ip cef ...',
       'ip domain lookup ...',
       'ip domain-lookup ...',
-      'ip dhcp snooping',
       'ip dhcp snooping information ...',
       'ip dhcp snooping database ...',
       'ip device tracking ...',
@@ -777,13 +993,18 @@ function finishPort(context: Context, draft: PortDraft, knownVlans: number[]): v
     port.mode = 'routed';
     return;
   }
+  const trunkSettings = draft.accessVlan === undefined && (draft.nativeVlan !== undefined || draft.allowed !== undefined);
   const command = draft.modeCommand ?? 'access';
   const mode = command.split(' ')[0];
-  if (abbreviates(mode, 'trunk', 2)) port.mode = 'trunk';
+  if (draft.modeCommand === undefined && trunkSettings) {
+    // Without "switchport mode", a Catalyst negotiates the mode. A script that changes the VLANs of a trunk does not repeat its mode either.
+    port.mode = 'trunk';
+    note('The port has settings of a trunk ("switchport trunk ...") and no "switchport mode": converted as a trunk');
+  } else if (abbreviates(mode, 'trunk', 2)) port.mode = 'trunk';
   else if (abbreviates(mode, 'access', 2)) port.mode = 'access';
   else if (abbreviates(mode, 'dynamic', 2)) {
     // The mode is negotiated with the neighbour. The settings of the port say what it was meant for.
-    port.mode = draft.accessVlan === undefined && (draft.nativeVlan !== undefined || draft.allowed !== undefined) ? 'trunk' : 'access';
+    port.mode = trunkSettings ? 'trunk' : 'access';
     note(`"switchport mode ${command}" is negotiated with the neighbour: converted as ${port.mode === 'trunk' ? 'a trunk' : 'an access port'}`);
   } else {
     port.mode = 'access';
@@ -795,7 +1016,6 @@ function finishPort(context: Context, draft: PortDraft, knownVlans: number[]): v
     port.accessVlan = draft.accessVlan ?? 1;
     port.voiceVlan = draft.voiceVlan;
   } else {
-    port.nativeVlan = draft.nativeVlan;
     if (draft.allowed === undefined || draft.allowed === 'all') port.allowedVlans = 'all';
     else {
       // The VLAN database of a Cisco switch is often not in the file: a short range is taken as written.
@@ -803,15 +1023,25 @@ function finishPort(context: Context, draft: PortDraft, knownVlans: number[]): v
       const removed = draft.removed.flatMap((range) => (allowed === 'all' ? [] : allowed.filter((id) => id >= range.from && id <= range.to)));
       port.allowedVlans = allowed === 'all' ? 'all' : allowed.filter((id) => !removed.includes(id) && !LEGACY_VLANS.includes(id));
     }
+    // Without "switchport trunk native vlan", the native VLAN of a trunk is VLAN 1. Frames without
+    // a tag only pass when the trunk allows that VLAN.
+    const allowsVlan1 = port.allowedVlans === 'all' || (Array.isArray(draft.allowed) && draft.allowed.some((range) => range.from <= 1) && !draft.removed.some((range) => range.from <= 1));
+    port.nativeVlan = draft.nativeVlan ?? (allowsVlan1 ? 1 : undefined);
   }
 
-  port.stpEdge = draft.bpduGuard || (draft.portfast ?? (port.mode === 'access' && context.portfastDefault));
+  const portfast = draft.portfast === undefined ? port.mode === 'access' && context.portfastDefault : draft.portfast === 'trunk' || (draft.portfast === 'access' && port.mode === 'access');
+  port.stpEdge = draft.bpduGuard || portfast;
   // With a fixed speed and a fixed duplex, the port does not negotiate.
-  port.autoneg = port.speed === 'auto' || port.duplex === 'auto';
+  port.autoneg = !draft.noNegotiate && (port.speed === 'auto' || port.duplex === 'auto');
+  // The MTU of the port, or the one of the switch. Mist counts the Ethernet header: 1500 is the default of both.
+  const systemMtu = /^(Fast)?Ethernet/i.test(port.name) ? context.systemMtu : (context.jumboMtu ?? context.systemMtu);
+  const mtu = draft.mtu ?? (port.kind === 'physical' || port.kind === 'lag' ? systemMtu : undefined);
+  port.mtu = mtu === undefined || mtu === DEFAULT_MTU ? undefined : mtu + ETHERNET_HEADER;
   port.auth.dot1x = draft.dot1x || draft.mab;
   port.auth.macAuth = draft.mab;
   port.auth.macAuthOnly = draft.mab && !draft.dot1x;
-  if (draft.periodicReauthentication) port.auth.reauthInterval = draft.reauthenticationTimer;
+  // "authentication periodic" alone asks again every hour. With "server", the RADIUS server gives the interval.
+  if (draft.periodicReauthentication && draft.reauthenticationTimer !== 'server') port.auth.reauthInterval = draft.reauthenticationTimer ?? REAUTH_PERIOD;
   if (draft.portSecurity) port.macLimit = draft.portSecurityMaximum ?? 1;
   port.stormControl = stormControlOf(draft.storm, draft.stormShutdown, (code, text) => context.report.portNote('warning', code, text, draft.line, port.name));
 }
@@ -838,6 +1068,9 @@ export function extractCiscoIos(file: SourceFile, report: Report): Device {
     snmp: newCiscoSnmp(newSnmp(), report),
     portfastDefault: false,
     dhcpSnooping: [],
+    dhcpSnoopingEnabled: false,
+    dot1xEnabled: false,
+    radiusServers: [],
     sviVlans: [],
     banners: new Map(),
   };
@@ -847,7 +1080,7 @@ export function extractCiscoIos(file: SourceFile, report: Report): Device {
     if (LEGACY_VLANS.includes(row.id) || !isVlanId(String(row.id))) continue;
     const vlan = vlanOf(context, row.id);
     vlan.declared = true;
-    vlan.name ??= row.name;
+    if (!isFactoryVlanName(row.name, row.id)) vlan.name ??= row.name;
     noteVlanLine(vlan, row.line);
     report.linesAre([row.line], 'converted');
   }
@@ -900,7 +1133,18 @@ export function extractCiscoIos(file: SourceFile, report: Report): Device {
   // The VLANs that ports refer to exist, even when nothing else in the file declares them.
   for (const port of device.ports) if (!port.lag) referencedVlans(port).forEach((id) => vlanOf(context, id));
 
-  // DHCP snooping is enabled on the listed VLANs that the switch has.
+  // 802.1X does nothing on a Cisco switch until "dot1x system-auth-control" turns it on. A template has no such
+  // switch: its port usages turn 802.1X on.
+  const dot1xPorts = drafts.filter((draft) => draft.dot1x && device.ports.includes(draft.port));
+  if (dot1xPorts.length > 0 && !context.dot1xEnabled) {
+    report.warning('dot1x-not-enabled', `802.1X is configured on ${dot1xPorts.length} port${dot1xPorts.length === 1 ? '' : 's'}, and the file does not turn it on for the switch ("dot1x system-auth-control"). The template turns it on for these ports: check that this is what you want`, dot1xPorts.map((draft) => draft.line));
+  }
+
+  // DHCP snooping is enabled on the listed VLANs that the switch has, once "ip dhcp snooping" turns it on.
+  if (context.dhcpSnooping.length > 0 && !context.dhcpSnoopingEnabled) {
+    report.warning('dhcp-snooping-not-enabled', 'DHCP snooping: the file lists VLANs ("ip dhcp snooping vlan") and does not turn DHCP snooping on ("ip dhcp snooping"), so the switch does not do it: not converted', context.dhcpSnoopingLine === undefined ? undefined : [context.dhcpSnoopingLine], 'dhcp_snooping');
+    context.dhcpSnooping = [];
+  }
   const snooping = expandVlanRanges(context.dhcpSnooping, [...context.vlans.keys()], false);
   for (const vlan of context.vlans.values()) vlan.dhcpSnooping = snooping === 'all' || snooping.includes(vlan.id);
   // A link aggregation is trusted when the file says so on the aggregation or on one of its members.
@@ -917,6 +1161,7 @@ export function extractCiscoIos(file: SourceFile, report: Report): Device {
     }
   }
 
+  finishRadius(context);
   finishCiscoSnmp(context.snmp);
   device.vlans = [...context.vlans.values()];
   report.flush();

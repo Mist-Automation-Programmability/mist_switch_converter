@@ -282,11 +282,11 @@
           "port": "1812",
           "host": "10.0.0.80",
           "secret": "to_be_replaced",
-          "timeout": 5
+          "timeout": 3
         }
       ],
       "auth_servers_retries": 3,
-      "auth_servers_timeout": 5,
+      "auth_servers_timeout": 3,
       "coa_enabled": true,
       "coa_port": 3799
     },

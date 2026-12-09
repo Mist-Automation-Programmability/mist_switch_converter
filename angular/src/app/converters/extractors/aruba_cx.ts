@@ -23,7 +23,7 @@ import { expandArubaInterfaceRange, readArubaInterface } from './aruba_cx_interf
 import { ArubaSnmp, arubaSnmpServerRules, arubaSnmpv3Rules, finishArubaSnmp, newArubaSnmp } from './aruba_cx_snmp';
 import { addMissingLags, NOT_A_SWITCH_PORT, referencedVlans, stormControlOf, StormTraffic } from './common';
 import { ignore, rule, RulePattern, RuleTable } from './rules';
-import { expandVlanRanges, isIpAddress, isVlanId, parseVlanList, subnetOf, VlanRange } from './values';
+import { expandVlanRanges, isIpAddress, isVlanId, parseVlanList, portNumber, subnetOf, VlanRange, wholeNumber } from './values';
 
 /** After these keywords comes another keyword, so two words name the command in a report. */
 const GLOBAL_KEYWORDS = new Set(['aaa', 'ip', 'ipv6', 'port-access', 'radius', 'router', 'snmp-server', 'snmpv3']);
@@ -37,6 +37,8 @@ const SPEEDS: Record<string, Speed> = { '10': '10m', '100': '100m', '1000': '1g'
 const RADIUS_AUTH_PORT = 1812;
 const RADIUS_ACCT_PORT = 1813;
 const RADIUS_TIMEOUT = 5;
+/** AOS-CX sends a request to a RADIUS server once more when it gets no answer. */
+const RADIUS_RETRIES = 1;
 const TACACS_PORT = 49;
 const COA_PORT = 3799;
 const SYSLOG_PORTS: Record<string, number> = { udp: 514, tcp: 1470, tls: 6514 };
@@ -130,6 +132,12 @@ interface RadiusDraft {
   authPort: number;
   acctPort: number;
   timeout?: number;
+  retries?: number;
+}
+
+/** 802.1X or MAC authentication, turned on or off for the whole switch. */
+interface GlobalAuth {
+  enabled: boolean;
 }
 
 interface Context {
@@ -149,8 +157,12 @@ interface Context {
   /** The ports that link the members of a stack (VSF). */
   vsfLinks: Set<string>;
   radius: RadiusDraft[];
-  /** "radius-server timeout": the timeout of the servers that have none of their own. */
+  /** "radius-server timeout" and "radius-server retries": the timers of the servers that have none of their own. */
   radiusTimeout?: number;
+  radiusRetries?: number;
+  /** "aaa authentication port-access dot1x authenticator" and "... mac-auth" outside an interface, with "enable". */
+  dot1x: GlobalAuth;
+  macAuth: GlobalAuth;
   coaEnabled: boolean;
   coaPort?: number;
   banners: Map<string, { text: string; line: number }>;
@@ -201,16 +213,27 @@ const authMethodRules = new RuleTable<AuthMethod>(
     rule('disable', (method) => {
       method.enabled = false;
     }),
+    // A script, or a second block for the same port, takes a setting back with "no".
+    rule('no enable', (method) => {
+      method.enabled = false;
+    }),
     rule('reauth', (method) => {
       method.reauth = true;
     }),
+    rule('no reauth', (method) => {
+      method.reauth = false;
+    }),
     rule('reauth-period <seconds>', (method, m) => {
-      if (count(m.seconds) === undefined) return false;
-      method.reauthPeriod = count(m.seconds);
+      const seconds = wholeNumber(m.seconds, 1, 1_000_000_000);
+      if (seconds === undefined) return false;
+      method.reauthPeriod = seconds;
       return undefined;
     }),
     rule('cached-reauth', (method) => {
       method.cachedReauth = true;
+    }),
+    rule('no cached-reauth', (method) => {
+      method.cachedReauth = false;
     }),
     // Timers and retries: Mist has its own
     ignore('cached-reauth-period <seconds>', 'eapol-timeout <seconds>', 'max-eapol-requests <count>', 'max-retries <count>', 'quiet-period <seconds>', 'discovery-period <seconds>', 'initial-auth-response-timeout <seconds>', 'radius server-group <name>', 'auth-method <method>'),
@@ -226,6 +249,9 @@ const portSecurityRules = new RuleTable<PortSecurity>(
       security.enabled = true;
     }),
     rule('disable', (security) => {
+      security.enabled = false;
+    }),
+    rule('no enable', (security) => {
       security.enabled = false;
     }),
     rule('client-limit <count>', (security, m) => {
@@ -293,7 +319,7 @@ const portRules = new RuleTable<PortDraft>(
     // Physical layer
     rule('speed <speed...>', (draft, m) => readSpeed(draft, m.speed.split(' '))),
     rule('mtu <bytes>', (draft, m) => {
-      const bytes = count(m.bytes);
+      const bytes = wholeNumber(m.bytes, 1, 65535);
       if (bytes === undefined) return false;
       // "show running-config all" prints the default on every port: it is the default of Mist too.
       draft.port.mtu = bytes === DEFAULT_MTU ? undefined : bytes + ETHERNET_HEADER;
@@ -574,9 +600,22 @@ function serverOptions(words: string[]): Map<string, string> {
   return options;
 }
 
-function numberOption(options: Map<string, string>, name: string): number | undefined {
-  return count(options.get(name) ?? '');
+function numberOption(options: Map<string, string>, name: string, min = 1, max = 65535): number | undefined {
+  return wholeNumber(options.get(name), min, max);
 }
+
+/** The global form of 802.1X or MAC authentication: only "enable" and "disable" are read, the rest is for the switch. */
+const globalAuthRules = new RuleTable<GlobalAuth>([
+  rule('enable', (auth) => {
+    auth.enabled = true;
+  }),
+  rule('disable', (auth) => {
+    auth.enabled = false;
+  }),
+  rule('no enable', (auth) => {
+    auth.enabled = false;
+  }),
+]);
 
 /** "logging <host> [udp | tcp | tls [<port>]] [severity <level>] [vrf <name>]". */
 function addSyslog(context: Context, host: string, words: string[]): void | false {
@@ -584,7 +623,8 @@ function addSyslog(context: Context, host: string, words: string[]): void | fals
   if (!isIpAddress(host) && !host.includes('.')) return false;
   const transport = words.findIndex((word) => word in SYSLOG_PORTS);
   const protocol = transport >= 0 ? words[transport] : 'udp';
-  const server = { host, protocol, port: count(words[transport + 1] ?? '') ?? SYSLOG_PORTS[protocol] };
+  // A port that is not one leaves the server on the port of its protocol.
+  const server = { host, protocol, port: portNumber(words[transport + 1]) ?? SYSLOG_PORTS[protocol] };
   addOnce(context.device.system.syslogServers, server, (a, b) => a.host === b.host && a.port === b.port && a.protocol === b.protocol);
   return undefined;
 }
@@ -654,12 +694,32 @@ const globalRules = new RuleTable<Context>(
     // RADIUS and TACACS+
     rule('radius-server host <host> ...', (context, m) => {
       const options = serverOptions(m.rest === '' ? [] : m.rest.split(' '));
-      context.radius.push({ host: m.host, authPort: numberOption(options, 'port') ?? RADIUS_AUTH_PORT, acctPort: numberOption(options, 'acct-port') ?? RADIUS_ACCT_PORT, timeout: numberOption(options, 'timeout') });
+      context.radius.push({
+        host: m.host,
+        authPort: numberOption(options, 'port') ?? RADIUS_AUTH_PORT,
+        acctPort: numberOption(options, 'acct-port') ?? RADIUS_ACCT_PORT,
+        timeout: numberOption(options, 'timeout', 1, 1000),
+        retries: numberOption(options, 'retries', 0, 100),
+      });
     }),
     rule('radius-server timeout <seconds>', (context, m) => {
-      if (count(m.seconds) === undefined) return false;
-      context.radiusTimeout = count(m.seconds);
+      const seconds = wholeNumber(m.seconds, 1, 1000);
+      if (seconds === undefined) return false;
+      context.radiusTimeout = seconds;
       return undefined;
+    }),
+    rule('radius-server retries <count>', (context, m) => {
+      const retries = wholeNumber(m.count, 0, 100);
+      if (retries === undefined) return false;
+      context.radiusRetries = retries;
+      return undefined;
+    }),
+    // 802.1X and MAC authentication do nothing on a port until they are turned on for the switch.
+    rule('aaa authentication port-access dot1x authenticator ...', (context, _m, statement) => {
+      nestedLines(statement, 5).forEach((line) => globalAuthRules.apply(context.dot1x, line));
+    }),
+    rule('aaa authentication port-access mac-auth ...', (context, _m, statement) => {
+      nestedLines(statement, 4).forEach((line) => globalAuthRules.apply(context.macAuth, line));
     }),
     rule('tacacs-server host <host> ...', (context, m) => {
       const options = serverOptions(m.rest === '' ? [] : m.rest.split(' '));
@@ -672,8 +732,9 @@ const globalRules = new RuleTable<Context>(
       context.coaEnabled = true;
     }),
     rule('radius dyn-authorization port <port>', (context, m) => {
-      if (count(m.port) === undefined) return false;
-      context.coaPort = count(m.port);
+      const port = portNumber(m.port);
+      if (port === undefined) return false;
+      context.coaPort = port;
       return undefined;
     }),
 
@@ -703,11 +764,9 @@ const globalRules = new RuleTable<Context>(
       'radius-server ...',
       'tacacs-server ...',
       'radius dyn-authorization ...',
-      // The groups of servers, and 802.1X and MAC authentication turned on for the switch
+      // The groups of servers
       'aaa group server ...',
       'aaa accounting port-access ...',
-      'aaa authentication port-access dot1x authenticator',
-      'aaa authentication port-access mac-auth',
     ),
   ],
   { otherwise: [ignore('no ...')] },
@@ -756,7 +815,10 @@ function finishPort(context: Context, draft: PortDraft, knownVlans: number[], de
       // Nothing leaves the port without a tag: the native VLAN is one more VLAN of the trunk.
       port.allowedVlans = allowed === 'all' || draft.nativeVlan === undefined || allowed.includes(draft.nativeVlan) ? allowed : [draft.nativeVlan, ...allowed];
     } else {
-      port.nativeVlan = draft.nativeVlan;
+      // Without "vlan trunk native", the native VLAN of a trunk is VLAN 1. Frames without a tag only
+      // pass when the trunk allows that VLAN.
+      const allowsVlan1 = draft.allowed === undefined || draft.allowed === 'all' || draft.allowed.some((range) => range.from <= 1);
+      port.nativeVlan = draft.nativeVlan ?? (allowsVlan1 ? 1 : undefined);
       port.allowedVlans = allowed;
     }
     // AOS-CX has no voice VLAN on a port: a port for a phone and a computer is a trunk with the
@@ -840,6 +902,8 @@ export function extractArubaCx(file: SourceFile, report: Report): Device {
     sviVlans: [],
     vsfLinks: new Set(),
     radius: [],
+    dot1x: { enabled: false },
+    macAuth: { enabled: false },
     coaEnabled: false,
     banners: new Map(),
   };
@@ -873,6 +937,11 @@ export function extractArubaCx(file: SourceFile, report: Report): Device {
     const timeout = server.timeout ?? context.radiusTimeout ?? RADIUS_TIMEOUT;
     addOnce(system.radius.auth, { host: server.host, port: server.authPort, timeout }, sameServer);
     addOnce(system.radius.acct, { host: server.host, port: server.acctPort, timeout }, sameServer);
+  }
+  // A template has one pair of timers for its servers: those of the switch, or of its first server.
+  if (context.radius.length > 0) {
+    system.radius.timeout = context.radius[0].timeout ?? context.radiusTimeout ?? RADIUS_TIMEOUT;
+    system.radius.retries = context.radius[0].retries ?? context.radiusRetries ?? RADIUS_RETRIES;
   }
   if (context.coaEnabled) system.radius.coaPort = context.coaPort ?? COA_PORT;
   if (context.roles.size > 0) {
@@ -919,6 +988,16 @@ export function extractArubaCx(file: SourceFile, report: Report): Device {
     ports.push(port);
     draft.unknown.forEach((entry) => report.portSettingNotConverted(entry.command, entry.line, port.name));
   }
+  // 802.1X and MAC authentication do nothing on a port until the switch turns them on. A template has
+  // no such switch: its port usages turn them on.
+  const notTurnedOn = (label: string, command: string, enabled: boolean, uses: (draft: PortDraft) => boolean): void => {
+    const using = drafts.filter((draft) => ports.includes(draft.port) && uses(draft));
+    if (using.length === 0 || enabled) return;
+    report.warning('auth-not-enabled', `${label} is configured on ${using.length} port${using.length === 1 ? '' : 's'}, and the file does not turn it on for the switch ("${command}" with "enable"). The template turns it on for these ports: check that this is what you want`, using.map((draft) => draft.line));
+  };
+  notTurnedOn('802.1X', 'aaa authentication port-access dot1x authenticator', context.dot1x.enabled, (draft) => draft.dot1x.enabled);
+  notTurnedOn('MAC authentication', 'aaa authentication port-access mac-auth', context.macAuth.enabled, (draft) => draft.macAuth.enabled);
+
   // Whether an aggregation runs LACP is said on the aggregated interface.
   const lacpOf = (name: string): boolean => context.drafts.get(name)?.lacpMode !== undefined;
   const converted = ports.filter((port) => !(port.lag && routedLags.has(port.lag.name)));

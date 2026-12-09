@@ -7,9 +7,9 @@
  */
 import { Device, Port } from '../model';
 import { Report } from '../report';
-import { clamp, MIST_LIMITS, USUAL_MAX_AE_INDEX, withinLimits } from './limits';
+import { clamp, MAX_AE_INDEX, MIST_LIMITS, USUAL_MAX_AE_INDEX, withinLimits } from './limits';
 import { emptyTemplate, MistPortConfig, MistSwitchRule, MistTemplate, SECRET_PLACEHOLDER } from './mist';
-import { buildSnmp } from './snmp';
+import { buildSnmp, hasSnmp } from './snmp';
 import { buildNetworks, Networks } from './networks';
 import { Origin, OriginSource } from './origin';
 import { PortUsages, portUsageOf } from './port_usages';
@@ -162,7 +162,7 @@ function buildSwitchRules(devices: Device[], networks: Networks, usages: PortUsa
         }
         continue;
       }
-      if (port.kind === 'lag' && port.aeIndex !== undefined && (!Number.isInteger(port.aeIndex) || port.aeIndex < 0)) {
+      if (port.kind === 'lag' && port.aeIndex !== undefined && (!Number.isInteger(port.aeIndex) || port.aeIndex < 0 || port.aeIndex > MAX_AE_INDEX)) {
         fileReport.warning('lag-index', `${port.name}: its number gives no link aggregation of a Juniper switch, which are numbered from ae0: not converted`);
         fileReport.linesAre([...port.lineNumbers, ...members.flatMap((member) => member.lineNumbers)], 'not-converted');
         continue;
@@ -244,7 +244,7 @@ const SYSTEM_PARTS: Array<{ path: string; gives: (device: Device) => boolean }> 
   { path: 'radius_config', gives: (device) => device.system.radius.auth.length + device.system.radius.acct.length > 0 || device.system.radius.coaPort !== undefined },
   { path: 'switch_mgmt', gives: (device) => device.system.tacacs.auth.length + device.system.tacacs.acct.length > 0 || device.system.banner !== undefined },
   { path: 'remote_syslog', gives: (device) => device.system.syslogServers.length > 0 },
-  { path: 'snmp_config', gives: (device) => device.system.snmp !== undefined },
+  { path: 'snmp_config', gives: (device) => hasSnmp(device.system.snmp) },
   { path: 'dhcp_snooping', gives: (device) => device.vlans.some((vlan) => vlan.dhcpSnooping) },
 ];
 
@@ -309,7 +309,13 @@ export function buildTemplate(devices: Device[], report: Report, copyClearTextSe
     addServers(tacacs.acct_servers, system.tacacs.acct, endpoint, seen.tacacsAcct, (server) => ({ host: server.host, port: String(server.port), secret: SECRET_PLACEHOLDER, timeout: 10 }));
     tacacs.enabled = tacacs.tacplus_servers.length > 0 || tacacs.acct_servers.length > 0;
 
-    addServers(template.remote_syslog.servers, system.syslogServers, endpoint, seen.syslog, (server) => ({ host: server.host, protocol: server.protocol, port: String(server.port), contents: [{ facility: 'any', severity: 'any' }] }));
+    // Mist sends logs over UDP or TCP. A server that wants TLS gets TCP, the closest: it has to be checked.
+    const overTls = system.syslogServers.filter((server) => server.protocol !== 'udp' && server.protocol !== 'tcp');
+    if (overTls.length > 0) {
+      report.forFile(device.file).warning('syslog-protocol', `Syslog over TLS has no equivalent in a template: ${overTls.map((server) => server.host).join(', ')} ${overTls.length === 1 ? 'is' : 'are'} set to TCP. Check that the server accepts it, and its port`, undefined, 'remote_syslog');
+    }
+    const syslog = system.syslogServers.map((server) => ({ ...server, protocol: server.protocol === 'udp' ? 'udp' : 'tcp' }));
+    addServers(template.remote_syslog.servers, syslog, endpoint, seen.syslog, (server) => ({ host: server.host, protocol: server.protocol, port: String(server.port), contents: [{ facility: 'any', severity: 'any' }] }));
     template.remote_syslog.enabled = template.remote_syslog.servers.length > 0;
 
     if (system.banner) banners.push({ file: device.file, banner: system.banner });

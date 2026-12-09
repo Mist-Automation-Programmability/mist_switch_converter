@@ -16,6 +16,7 @@ describe('Cisco IOS: reading a file', () => {
       `
       ip name-server 10.0.0.53
       ip dhcp snooping vlan 10,20
+      ip dhcp snooping
       !
       interface GigabitEthernet1/0/1
        description User port
@@ -672,6 +673,7 @@ describe('Cisco IOS: storm control', () => {
 describe('Cisco IOS: DHCP snooping trust', () => {
   const ports = (snooping: string): string => `
     ${snooping}
+    ip dhcp snooping
     interface GigabitEthernet1/0/1
      switchport access vlan 10
     !
@@ -716,6 +718,7 @@ describe('Cisco IOS: DHCP snooping trust', () => {
     const result = await convert(
       ios(
         `
+        ip dhcp snooping
         ip dhcp snooping vlan 10
         interface Port-channel1
          switchport mode trunk
@@ -1368,9 +1371,36 @@ describe('Cisco IOS: system settings', () => {
   });
 
   it('enables DHCP snooping on the listed VLANs that are known', async () => {
-    const result = await convert(ios('ip dhcp snooping vlan 10,20,30-31', { vlans: VLANS }));
+    const result = await convert(ios('ip dhcp snooping\nip dhcp snooping vlan 10,20,30-31', { vlans: VLANS }));
 
     expect(result.template.dhcp_snooping).toEqual({ enabled: true, networks: ['users', 'voice', 'printers'] });
+  });
+
+  it('does not enable DHCP snooping when the file lists VLANs and does not turn it on, and says so', async () => {
+    const result = await convert(
+      ios(
+        `
+        ip dhcp snooping vlan 10,20
+        !
+        interface GigabitEthernet1/0/1
+         switchport mode trunk
+        !
+        `,
+        { vlans: VLANS },
+      ),
+    );
+
+    // On the switch, the list of VLANs does nothing without "ip dhcp snooping". Turning it on in the
+    // template would refuse the DHCP servers that the switch accepts today.
+    expect(result.template.dhcp_snooping).toEqual({ enabled: false, networks: [] });
+    expect(usageFor(result, 'GigabitEthernet1/0/1')).not.toHaveProperty('allow_dhcpd');
+    expect(logsOf(result, 'warning')).toEqual(['DHCP snooping: the file lists VLANs ("ip dhcp snooping vlan") and does not turn DHCP snooping on ("ip dhcp snooping"), so the switch does not do it: not converted']);
+  });
+
+  it('applies "no ip dhcp snooping" of a script', async () => {
+    const result = await convert(ios('ip dhcp snooping\nip dhcp snooping vlan 10\nno ip dhcp snooping', { vlans: VLANS }));
+
+    expect(result.template.dhcp_snooping.enabled).toBe(false);
   });
 
   it('converts the "banner motd" text (A4)', async () => {
@@ -1709,5 +1739,430 @@ describe('Cisco IOS: SNMP', () => {
     );
 
     expect(logsOf(result, 'info').filter((message) => message.startsWith('Not converted'))).toEqual(['Not converted: "snmp-server trap-source"', 'Not converted: "snmp-server ifindex"', 'Not converted: "snmp-server group"']);
+  });
+});
+
+/** The warnings of a conversion, without the one about the VLAN table that these files do not have. */
+const warningsOf = (result: Awaited<ReturnType<typeof convert>>): string[] => logsOf(result, 'warning').filter((message) => !message.startsWith('Unable to retrieve the VLAN list'));
+
+describe('Cisco IOS: what the switch does when the file says nothing', () => {
+  it('gives a trunk the native VLAN 1 when the trunk allows it', async () => {
+    const result = await convert(
+      ios(`
+        interface GigabitEthernet1/0/1
+         switchport mode trunk
+        !
+        interface GigabitEthernet1/0/2
+         switchport mode trunk
+         switchport trunk allowed vlan 1,10,20
+        !
+        interface GigabitEthernet1/0/3
+         switchport mode trunk
+         switchport trunk allowed vlan 10,20
+        !
+        interface GigabitEthernet1/0/4
+         switchport mode trunk
+         switchport trunk native vlan 99
+        !
+        interface GigabitEthernet1/0/5
+         switchport mode trunk
+         switchport trunk allowed vlan 1-100
+         switchport trunk allowed vlan remove 1
+        !
+      `),
+    );
+
+    // Frames without a tag are in VLAN 1 on a Cisco trunk. A Mist trunk without port_network drops them.
+    expect(usageFor(result, 'GigabitEthernet1/0/1')).toMatchObject({ all_networks: true, port_network: 'default' });
+    expect(usageFor(result, 'GigabitEthernet1/0/2')).toMatchObject({ networks: ['default', 'vlan10', 'vlan20'], port_network: 'default' });
+    // VLAN 1 is not allowed on the trunk: the switch drops the frames without a tag.
+    expect(usageFor(result, 'GigabitEthernet1/0/3')).not.toHaveProperty('port_network');
+    expect(usageFor(result, 'GigabitEthernet1/0/4').port_network).toBe('vlan99');
+    expect(usageFor(result, 'GigabitEthernet1/0/5')).not.toHaveProperty('port_network');
+    expect(vlanIds(result)).toMatchObject({ default: 1 });
+    expect(missingNetworks(result)).toEqual([]);
+  });
+
+  it('counts the Ethernet header in the MTU, as Mist does, and leaves the default out', async () => {
+    const result = await convert(
+      ios(`
+        interface GigabitEthernet1/0/1
+         mtu 9198
+        !
+        interface GigabitEthernet1/0/2
+         mtu 1500
+        !
+        interface GigabitEthernet1/0/3
+         mtu 9216
+        !
+        interface GigabitEthernet1/0/4
+         mtu 99999999
+        !
+      `),
+    );
+
+    expect(usageFor(result, 'GigabitEthernet1/0/1').mtu).toBe(9212);
+    expect(usageFor(result, 'GigabitEthernet1/0/2')).not.toHaveProperty('mtu');
+    expect(usageFor(result, 'GigabitEthernet1/0/3').mtu).toBe(9216);
+    expect(usageFor(result, 'GigabitEthernet1/0/4')).not.toHaveProperty('mtu');
+    expect(warningsOf(result)).toEqual(['Not converted: "mtu" on GigabitEthernet1/0/4', 'An MTU of 9230 is above what Mist accepts: set to 9216 on GigabitEthernet1/0/3']);
+  });
+
+  it('gives the MTU of the switch ("system mtu") to the ports that have none', async () => {
+    const result = await convert(
+      ios(`
+        system mtu 9198
+        !
+        interface GigabitEthernet1/0/1
+         switchport access vlan 10
+        !
+        interface GigabitEthernet1/0/2
+         switchport access vlan 10
+         mtu 1500
+        !
+      `),
+    );
+    const older = await convert(
+      ios(`
+        system mtu 1998
+        system mtu jumbo 9000
+        system mtu routing 1500
+        !
+        interface FastEthernet0/1
+         switchport access vlan 10
+        !
+        interface GigabitEthernet0/1
+         switchport access vlan 10
+        !
+      `),
+    );
+
+    expect(usageFor(result, 'GigabitEthernet1/0/1').mtu).toBe(9212);
+    expect(usageFor(result, 'GigabitEthernet1/0/2')).not.toHaveProperty('mtu');
+    expect(logsOf(result, 'info', 'warning').join('\n')).not.toContain('Not converted');
+    // The switches that have "jumbo" keep "system mtu" for their FastEthernet ports.
+    expect(usageFor(older, 'FastEthernet0/1').mtu).toBe(2012);
+    expect(usageFor(older, 'GigabitEthernet0/1').mtu).toBe(9014);
+  });
+
+  it('makes a trunk an edge port with "spanning-tree portfast trunk" only', async () => {
+    const result = await convert(
+      ios(`
+        spanning-tree portfast default
+        !
+        interface GigabitEthernet1/0/1
+         switchport mode trunk
+         spanning-tree portfast
+        !
+        interface GigabitEthernet1/0/2
+         switchport mode trunk
+         spanning-tree portfast edge trunk
+        !
+        interface GigabitEthernet1/0/3
+         switchport mode access
+         spanning-tree portfast
+        !
+        interface GigabitEthernet1/0/4
+         switchport mode trunk
+        !
+      `),
+    );
+
+    // Without "trunk", the switch applies PortFast only while the port is an access port.
+    expect(usageFor(result, 'GigabitEthernet1/0/1').stp_edge).toBe(false);
+    expect(usageFor(result, 'GigabitEthernet1/0/2').stp_edge).toBe(true);
+    expect(usageFor(result, 'GigabitEthernet1/0/3').stp_edge).toBe(true);
+    expect(usageFor(result, 'GigabitEthernet1/0/4').stp_edge).toBe(false);
+  });
+
+  it('asks for a new authentication every hour after "authentication periodic" alone', async () => {
+    const port = (number: number, ...settings: string[]): string => [`interface GigabitEthernet1/0/${number}`, ' switchport access vlan 10', ' dot1x pae authenticator', ...settings.map((setting) => ` ${setting}`), '!'].join('\n');
+    const result = await convert(
+      ios(
+        [
+          'dot1x system-auth-control',
+          port(1, 'authentication periodic'),
+          port(2, 'authentication periodic', 'authentication timer reauthenticate server'),
+          port(3, 'dot1x reauthentication', 'dot1x timeout reauth-period 7200'),
+          port(4, 'authentication timer reauthenticate 600'),
+          port(5, 'authentication periodic', 'authentication timer reauthenticate 5'),
+        ].join('\n'),
+      ),
+    );
+
+    expect(usageFor(result, 'GigabitEthernet1/0/1').reauth_interval).toBe(3600);
+    // The RADIUS server gives the interval: nothing to write.
+    expect(usageFor(result, 'GigabitEthernet1/0/2')).not.toHaveProperty('reauth_interval');
+    expect(usageFor(result, 'GigabitEthernet1/0/3').reauth_interval).toBe(7200);
+    // A timer without "authentication periodic" is not used by the switch.
+    expect(usageFor(result, 'GigabitEthernet1/0/4')).not.toHaveProperty('reauth_interval');
+    expect(usageFor(result, 'GigabitEthernet1/0/5').reauth_interval).toBe(10);
+    expect(warningsOf(result)).toEqual(['A re-authentication every 5 seconds is under what Mist accepts: set to 10 on GigabitEthernet1/0/5']);
+  });
+
+  it('warns when ports have 802.1X and the switch does not turn it on', async () => {
+    const body = `
+      interface GigabitEthernet1/0/1
+       switchport access vlan 10
+       authentication port-control auto
+       dot1x pae authenticator
+      !
+      interface GigabitEthernet1/0/2
+       switchport access vlan 10
+       authentication port-control auto
+       dot1x pae authenticator
+      !
+    `;
+    const off = await convert(ios(body));
+    const on = await convert(ios(`dot1x system-auth-control\n${body}`));
+
+    expect(warningsOf(off)).toEqual(['802.1X is configured on 2 ports, and the file does not turn it on for the switch ("dot1x system-auth-control"). The template turns it on for these ports: check that this is what you want']);
+    expect(usageFor(off, 'GigabitEthernet1/0/1').port_auth).toBe('dot1x');
+    expect(warningsOf(on)).toEqual([]);
+  });
+
+  it('reads the timers of the RADIUS servers', async () => {
+    const result = await convert(
+      ios(`
+        radius server ISE1
+         address ipv4 10.0.0.80 auth-port 1812 acct-port 1813
+        !
+        radius server ISE2
+         address ipv4 10.0.0.81 auth-port 1812 acct-port 1813
+         timeout 20
+         retransmit 1
+        !
+        radius-server timeout 10
+        radius-server retransmit 5
+        radius-server dead-criteria time 5 tries 3
+      `),
+    );
+    const own = await convert(
+      ios(`
+        radius server ISE
+         address ipv4 10.0.0.80 auth-port 1812 acct-port 1813
+         timeout 8
+         retransmit 2
+      `),
+    );
+    const none = await convert(ios('radius-server host 10.0.0.80 auth-port 1812 acct-port 1813 key 7 REDACTED'));
+
+    // The timers of the switch, which are written after the servers in a running configuration
+    expect(result.template.radius_config).toMatchObject({ auth_servers_retries: 5, auth_servers_timeout: 10 });
+    expect(result.template.radius_config.auth_servers.map((server) => server.timeout)).toEqual([10, 20]);
+    expect(own.template.radius_config).toMatchObject({ auth_servers_retries: 2, auth_servers_timeout: 8 });
+    expect(none.template.radius_config).toMatchObject({ auth_servers_retries: 3, auth_servers_timeout: 5 });
+  });
+
+  it('does not take the name that the switch gives to a VLAN without a name for a name', async () => {
+    const result = await convert(
+      ios(
+        `
+        vlan 30
+         name VLAN0030
+        !
+        vlan 40
+         name VLAN0010
+        !
+        `,
+        { vlans: { 10: 'VLAN0010', 20: 'VOICE' } },
+      ),
+    );
+
+    // "VLAN0010" is what "show vlan" prints for VLAN 10 when it has no name.
+    expect(vlanIds(result)).toEqual({ vlan10: 10, voice: 20, vlan30: 30, vlan0010: 40 });
+  });
+});
+
+describe('Cisco IOS: values that are not what the switch accepts', () => {
+  it('refuses a link aggregation whose number is not one', async () => {
+    const result = await convert(
+      ios(`
+        interface Port-channel0
+         switchport mode trunk
+        !
+        interface GigabitEthernet1/0/1
+         switchport access vlan 10
+         channel-group abc mode active
+        !
+        interface GigabitEthernet1/0/2
+         switchport access vlan 10
+         channel-group 99999 mode active
+        !
+      `),
+    );
+
+    expect(configuredPorts(result)).toEqual(['ge-0/0/0', 'ge-0/0/1']);
+    expect(portConfig(result, 'ge-0/0/0')).not.toHaveProperty('aggregated');
+    expect(warningsOf(result)).toEqual(['Not converted: "channel-group" on 2 ports, the first is GigabitEthernet1/0/1', 'Port-channel0 has no member port in the file: not converted']);
+  });
+
+  it('reads "speed nonegotiate", and reports the forms of "speed" that it does not convert', async () => {
+    const result = await convert(
+      ios(`
+        interface GigabitEthernet1/0/1
+         speed nonegotiate
+        !
+        interface GigabitEthernet1/0/2
+         speed auto 10 100
+        !
+        interface GigabitEthernet1/0/3
+         speed 100
+         duplex full
+        !
+        interface GigabitEthernet1/0/4
+         speed 100
+         duplex full
+         no speed
+        !
+      `),
+    );
+
+    expect(usageFor(result, 'GigabitEthernet1/0/1')).toMatchObject({ speed: 'auto', disable_autoneg: true });
+    expect(usageFor(result, 'GigabitEthernet1/0/2')).toMatchObject({ speed: 'auto', disable_autoneg: false });
+    expect(usageFor(result, 'GigabitEthernet1/0/3')).toMatchObject({ speed: '100m', duplex: 'full', disable_autoneg: true });
+    expect(usageFor(result, 'GigabitEthernet1/0/4')).toMatchObject({ speed: 'auto', duplex: 'full', disable_autoneg: false });
+    expect(warningsOf(result)).toEqual(['Not converted: "speed" on GigabitEthernet1/0/2']);
+  });
+
+  it('keeps the default port of a server whose port is not one', async () => {
+    const result = await convert(
+      ios(`
+        radius server ISE
+         address ipv4 10.0.0.80 auth-port 99999 acct-port 0
+         timeout 99999
+        !
+        tacacs server TAC
+         address ipv4 10.0.0.70
+         port 70000
+        !
+        logging host 10.0.0.60 transport tcp port 70000
+        logging host 10.0.0.61 transport xyz port 1514
+        logging host 10.0.0.62 transport udp port 1514
+      `),
+    );
+
+    expect(endpoints(result.template.radius_config.auth_servers)).toEqual(['10.0.0.80:1812']);
+    // Port 0 turns accounting off for the server.
+    expect(result.template.radius_config.acct_servers).toEqual([]);
+    expect(result.template.radius_config.auth_servers_timeout).toBe(5);
+    expect(endpoints(result.template.switch_mgmt.tacacs.tacplus_servers)).toEqual(['10.0.0.70:49']);
+    expect(endpoints(result.template.remote_syslog.servers)).toEqual(['10.0.0.60:514', '10.0.0.62:1514']);
+    expect(logsOf(result, 'info')).toEqual(['Not converted: "radius: timeout"', 'Not converted: "tacacs: port"']);
+  });
+
+  it('sets a syslog server over TLS to TCP, with a warning', async () => {
+    const result = await convert(ios('logging host 10.0.0.60 transport tls port 6514\nlogging host 10.0.0.61 transport tls'));
+
+    expect(result.template.remote_syslog.servers.map((server) => `${server.protocol} ${server.host}:${server.port}`)).toEqual(['tcp 10.0.0.60:6514', 'tcp 10.0.0.61:6514']);
+    expect(warningsOf(result)).toEqual(['Syslog over TLS has no equivalent in a template: 10.0.0.60, 10.0.0.61 are set to TCP. Check that the server accepts it, and its port']);
+  });
+
+  it('gives no subnet to an interface whose mask is not one', async () => {
+    const result = await convert(
+      ios(`
+        interface Vlan10
+         ip address 10.1.10.1 255.0.255.0
+        !
+        interface Vlan20
+         ip address 10.1.20.1 255.255.255.0
+        !
+      `),
+    );
+
+    expect(result.template.networks).toEqual({ vlan20: { vlan_id: '20', subnet: '10.1.20.0/24' } });
+  });
+
+  it('does not turn SNMP on for lines that give nothing to a template', async () => {
+    const traps = await convert(ios('snmp-server enable traps snmp linkdown linkup\nsnmp-server enable traps'));
+    const ignored = await convert(ios('snmp-server ifindex persist\nsnmp-server packetsize 1400\nsnmp-server zzz 1'));
+    const real = await convert(ios('snmp-server location Building A'));
+
+    expect(traps.template).not.toHaveProperty('snmp_config');
+    expect(ignored.template).not.toHaveProperty('snmp_config');
+    expect(real.template.snmp_config).toEqual({ enabled: true, location: 'Building A' });
+  });
+});
+
+describe('Cisco IOS: scripts that take settings back', () => {
+  it('converts a trunk whose script does not repeat "switchport mode trunk", with a warning', async () => {
+    const result = await convert(
+      ios(`
+        interface GigabitEthernet1/0/1
+         switchport trunk allowed vlan 10,20
+        !
+        interface GigabitEthernet1/0/2
+         switchport trunk native vlan 99
+         switchport access vlan 10
+        !
+      `),
+    );
+
+    expect(usageFor(result, 'GigabitEthernet1/0/1')).toMatchObject({ mode: 'trunk', networks: ['vlan10', 'vlan20'] });
+    // With an access VLAN too, nothing says that the port is a trunk.
+    expect(usageFor(result, 'GigabitEthernet1/0/2')).toMatchObject({ mode: 'access', port_network: 'vlan10' });
+    expect(warningsOf(result)).toEqual(['The port has settings of a trunk ("switchport trunk ...") and no "switchport mode": converted as a trunk on GigabitEthernet1/0/1']);
+  });
+
+  it('applies the "no" commands of a script to the settings above them', async () => {
+    const result = await convert(
+      ios(`
+        dot1x system-auth-control
+        interface GigabitEthernet1/0/1
+         description Old desk
+         switchport access vlan 10
+         switchport voice vlan 20
+         switchport port-security
+         switchport port-security mac-address sticky
+         spanning-tree portfast
+         spanning-tree bpduguard enable
+         power inline never
+         mtu 9000
+         mab
+         dot1x pae authenticator
+         authentication periodic
+         ip dhcp snooping trust
+         storm-control broadcast level 10.00
+         channel-group 1 mode active
+        !
+        interface GigabitEthernet1/0/1
+         no description
+         no switchport voice vlan
+         no switchport port-security mac-address sticky
+         no switchport port-security
+         no spanning-tree portfast
+         no spanning-tree bpduguard enable
+         no power inline never
+         no mtu
+         no mab
+         no dot1x pae authenticator
+         no authentication periodic
+         no ip dhcp snooping trust
+         no storm-control broadcast level
+         no channel-group
+        !
+        interface GigabitEthernet1/0/2
+         switchport mode trunk
+         switchport trunk native vlan 99
+         switchport trunk allowed vlan 10,20
+         no switchport trunk native vlan
+         no switchport trunk allowed vlan
+        !
+        interface GigabitEthernet1/0/3
+         switchport mode trunk
+         switchport access vlan 30
+         no switchport mode
+         no switchport access vlan
+        !
+      `),
+    );
+
+    const desk = usageFor(result, 'GigabitEthernet1/0/1');
+    expect(desk).toMatchObject({ mode: 'access', port_network: 'vlan10', mac_limit: 0, persist_mac: false, stp_edge: false, poe_disabled: false, enable_mac_auth: false });
+    for (const setting of ['voip_network', 'mtu', 'port_auth', 'reauth_interval', 'allow_dhcpd', 'storm_control']) expect(desk).not.toHaveProperty(setting);
+    expect(portConfig(result, 'ge-0/0/0')).toEqual({ key: 'ge-0/0/0', usage: 'access_vlan10' });
+    expect(usageFor(result, 'GigabitEthernet1/0/2')).toMatchObject({ mode: 'trunk', all_networks: true, port_network: 'default' });
+    expect(usageFor(result, 'GigabitEthernet1/0/3')).toMatchObject({ mode: 'access', port_network: 'default' });
+    expect(warningsOf(result)).toEqual([]);
   });
 });

@@ -19,12 +19,12 @@ export interface PartRef {
 
 /** Labels of the lists of settings, in the order of the Template list. */
 export const SETTINGS: ReadonlyArray<{ path: string; label: string; decided: string }> = [
-  { path: 'radius_config', label: 'RADIUS', decided: 'Each RADIUS server is listed once, with the port and the timeout of the first file that names it. Its key is replaced by to_be_replaced.' },
+  { path: 'radius_config', label: 'RADIUS', decided: 'Each RADIUS server is listed once, with the port and the timeout of the first file that names it. The retries and the timeout of the template are those of the first file that has authentication servers: what it says, or what its switch does by default. Keys are replaced by to_be_replaced.' },
   { path: 'switch_mgmt', label: 'Management', decided: 'Each TACACS+ server is listed once, its key replaced by to_be_replaced. The login banner is the one of the first file that has one.' },
   { path: 'ntp_servers', label: 'NTP servers', decided: 'Each server is listed once, in the order of the files.' },
   { path: 'dns_servers', label: 'DNS servers', decided: 'Each server is listed once, in the order of the files.' },
   { path: 'dns_suffix', label: 'DNS suffixes', decided: 'Each suffix is listed once, in the order of the files.' },
-  { path: 'remote_syslog', label: 'Syslog', decided: 'Each server is listed once, and receives every facility and severity.' },
+  { path: 'remote_syslog', label: 'Syslog', decided: 'Each server is listed once, and receives every facility and severity. Mist sends logs over UDP or TCP: a server over TLS is set to TCP.' },
   { path: 'snmp_config', label: 'SNMP', decided: 'A template has one SNMP configuration: what several files define under the same name comes from the first one. Location, contact and description are written only when the files agree.' },
   { path: 'dhcp_snooping', label: 'DHCP snooping', decided: 'A VLAN that one switch snoops is snooped on every switch of the template.' },
 ];

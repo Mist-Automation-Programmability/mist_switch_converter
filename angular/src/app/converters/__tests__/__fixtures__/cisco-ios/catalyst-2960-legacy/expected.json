@@ -207,6 +207,7 @@
         "networks": [],
         "poe_disabled": false,
         "stp_edge": false,
+        "port_network": "default",
         "persist_mac": false,
         "bypass_auth_when_server_down": false,
         "allow_dhcpd": false
