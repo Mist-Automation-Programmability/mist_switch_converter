@@ -20,7 +20,7 @@ import { readIndentedBlocks } from '../readers/indented_blocks';
 import { readIosCapture } from '../readers/ios_capture';
 import { sourceLineNumbers, sourceLines, Statement, textAfter } from '../readers/statement';
 import { expandArubaInterfaceRange, readArubaInterface } from './aruba_cx_interfaces';
-import { ArubaSnmp, arubaSnmpServerRules, arubaSnmpv3Rules, finishArubaSnmp, newArubaSnmp, readArubaSnmp } from './aruba_cx_snmp';
+import { ArubaSnmp, arubaSnmpServerRules, arubaSnmpv3Rules, finishArubaSnmp, newArubaSnmp } from './aruba_cx_snmp';
 import { addMissingLags, NOT_A_SWITCH_PORT, referencedVlans, stormControlOf, StormTraffic } from './common';
 import { ignore, rule, RulePattern, RuleTable } from './rules';
 import { expandVlanRanges, isIpAddress, isVlanId, parseVlanList, subnetOf, VlanRange } from './values';
@@ -49,8 +49,17 @@ const REAUTH_PERIOD = 3600;
 const ETHERNET_HEADER = 14;
 const DEFAULT_MTU = 1500;
 
-/** Words of the banner that an AOS-CX switch has when nobody sets one. "show running-config all" prints it. */
-const FACTORY_BANNER = ['Hewlett Packard Enterprise Development LP', 'RESTRICTED RIGHTS LEGEND'];
+/**
+ * The banner that an AOS-CX switch has when nobody sets one: "show running-config all" prints it.
+ * The whole text is compared, spaces aside, so that a banner that adds words to it is kept.
+ */
+const FACTORY_BANNER = /^\(C\) Copyright \d{4}(-\d{4})? Hewlett Packard Enterprise Development LP RESTRICTED RIGHTS LEGEND .* Please register your products now at: https:\/\/asp\.arubanetworks\.com$/;
+/** The name that VLAN 1 has when nobody names it. */
+const DEFAULT_VLAN_1_NAME = 'DEFAULT_VLAN_1';
+
+function isFactoryBanner(text: string): boolean {
+  return FACTORY_BANNER.test(text.replace(/\s+/g, ' ').trim());
+}
 
 /**
  * Commands of the switch that start like commands of a port. Written outside an interface,
@@ -430,7 +439,7 @@ const vlanBlockRules = new RuleTable<VlanBlock>(
     rule('name <name...>', (block, _m, statement) => {
       // A name belongs to a block that declares one VLAN.
       // VLAN 1 has the name DEFAULT_VLAN_1 when nobody names it: "show running-config all" prints it.
-      if (block.ids.length === 1 && !(block.ids[0] === 1 && textAfter(statement, 1) === 'DEFAULT_VLAN_1')) vlanOf(block.context, block.ids[0]).name ??= textAfter(statement, 1);
+      if (block.ids.length === 1 && !(block.ids[0] === 1 && textAfter(statement, 1) === DEFAULT_VLAN_1_NAME)) vlanOf(block.context, block.ids[0]).name ??= textAfter(statement, 1);
     }),
     rule('description <text...>', (block, _m, statement) => {
       if (block.ids.length === 1) vlanOf(block.context, block.ids[0]).alias ??= textAfter(statement, 1);
@@ -581,9 +590,10 @@ function addSyslog(context: Context, host: string, words: string[]): void | fals
 }
 
 function readSnmp(context: Context, table: RuleTable<ArubaSnmp>, statement: Statement): void | false {
-  const outcome = readArubaSnmp(context.snmp, table, statement);
-  if (outcome !== false) context.device.system.snmp = context.snmp.snmp;
-  return outcome;
+  const outcome = table.apply(context.snmp, { ...statement, words: statement.words.slice(1) });
+  // "snmp-server vrf mgmt" or "snmp-server agent-port 161" alone do not make an SNMP configuration.
+  if (outcome === 'converted') context.device.system.snmp = context.snmp.snmp;
+  return outcome === 'unknown' ? false : undefined;
 }
 
 const globalRules = new RuleTable<Context>(
@@ -710,7 +720,9 @@ function vlanOfRole(context: Context, name: string): number | undefined {
   const role = context.roles.get(name);
   if (role?.vlan !== undefined) return role.vlan;
   if (role?.vlanName === undefined) return undefined;
-  return [...context.vlans.values()].find((vlan) => vlan.name === role.vlanName)?.id;
+  const named = [...context.vlans.values()].find((vlan) => vlan.name === role.vlanName)?.id;
+  // VLAN 1 keeps its factory name on the switch, but the name is not read: see the "vlan" rules.
+  return named ?? (role.vlanName === DEFAULT_VLAN_1_NAME ? 1 : undefined);
 }
 
 /** What a port is when its block does not say, and how its ranges of VLANs are read. See `extractArubaCx`. */
@@ -848,13 +860,14 @@ export function extractArubaCx(file: SourceFile, report: Report): Device {
   const device = context.device;
   const system = device.system;
   device.hostname ??= capture.promptHostname;
-  const banner = context.banners.get('motd') ?? context.banners.get('exec');
-  if (banner !== undefined && FACTORY_BANNER.every((words) => banner.text.includes(words))) {
+  // The factory banner is left out before a banner is chosen, so that a banner written for "exec" is kept.
+  for (const [type, banner] of [...context.banners]) {
+    if (!isFactoryBanner(banner.text)) continue;
+    context.banners.delete(type);
     report.info('factory-banner', 'The banner is the one HPE gives a switch when nobody sets one: not converted', [banner.line]);
     report.linesAre([banner.line], 'ignored');
-  } else {
-    system.banner = banner?.text;
   }
+  system.banner = (context.banners.get('motd') ?? context.banners.get('exec'))?.text;
   const sameServer = (a: { host: string; port: number }, b: { host: string; port: number }): boolean => a.host === b.host && a.port === b.port;
   for (const server of context.radius) {
     const timeout = server.timeout ?? context.radiusTimeout ?? RADIUS_TIMEOUT;
