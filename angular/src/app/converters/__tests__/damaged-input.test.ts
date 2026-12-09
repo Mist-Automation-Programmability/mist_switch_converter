@@ -62,14 +62,16 @@ const NO_FAILURE: Record<string, Damage> = {
     const next = series(11);
     return eachLine((line) => line.split(' ').filter((word) => word === '' || next() > 0.2).join(' '))(text);
   },
-  'numbers replaced by huge ones': (text) => {
-    const next = series(13);
-    return text.replace(/\b\d+\b/g, (number) => (next() > 0.9 ? '99999999999' : number));
-  },
-  'numbers replaced by zero': (text) => {
-    const next = series(17);
-    return text.replace(/\b\d+\b/g, (number) => (next() > 0.9 ? '0' : number));
-  },
+  // Numbers that no switch accepts, or that one switch accepts and Mist does not
+  ...Object.fromEntries(
+    ['99999999999', '65536', '4095', '300', '1', '0'].map((value, index): [string, Damage] => [
+      `three numbers in ten replaced by ${value}`,
+      (text) => {
+        const next = series(13 + index);
+        return text.replace(/\b\d+\b/g, (number) => (next() > 0.7 ? value : number));
+      },
+    ]),
+  ),
   'words replaced by a word that is not one': (text) => {
     const next = series(19);
     return eachLine((line) => line.split(' ').map((word) => (word !== '' && next() > 0.92 ? 'zzz' : word)).join(' '))(text);

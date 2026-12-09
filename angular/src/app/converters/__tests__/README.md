@@ -22,7 +22,8 @@ npm run test:local    # only the real configurations of test_configs/ (local, ne
 | `cisco-ios.test.ts`, `junos.test.ts`, `aruba-cx.test.ts` | One feature at a time: a few lines of configuration, the part of the template they must produce. |
 | `shared.test.ts` | What does not depend on the vendor: file detection, port usage names, RADIUS, several files in one template. |
 | `golden.test.ts` | Whole configurations from `__fixtures__`, compared with the `expected.json` stored next to them. |
-| `invariants.test.ts` | Rules every template must respect (every network exists, port names are valid...), on every fixture. |
+| `invariants.test.ts` | Rules every template must respect (every network exists, port names are valid, numbers are within the ranges of the Mist API...), on every fixture. |
+| `damaged-input.test.ts` | Every fixture, damaged. Damage of the transport (line endings, encoding marks, terminal codes) must give the same result. Damage of the content (file cut, lines lost or shuffled, numbers and words replaced) must still give a template that respects every invariant. |
 | `fixture-privacy.test.ts` | No secret, public address or real domain in the fixtures and the tests. No file of `test_configs/` in git. |
 | `local-configs.test.ts` | Real configurations in `test_configs/`, compared with the results of the previous run. Local only, skipped when the folder does not exist. |
 | `unit/` | The building blocks of the converter on their own: readers, command rules, values, port names, extractors, file detection, the `convert()` entry point. |
@@ -136,7 +137,7 @@ builder.
 | B16 | Junos: the server lists of `access profile <name> radius` were not read. A server listed as `accounting-server` was not an accounting server unless it had `accounting-port`. | When the file has an access profile, its lists say which server is used for what. |
 | C3 | Two files that named the same VLAN id differently left a port usage pointing to a network that did not exist. | A VLAN id has one network, named by the first file that names it. The other names are listed in a warning. |
 | C4 | Two files that used the same VLAN name for different ids kept one of the two VLANs only. | Both are kept. The second one gets the id in its name (`users-vl20`). |
-| C5 | Port usage names kept characters such as `+`, `/`, `.`, `(`. | Names only have lower case letters, digits and `_`, plus `-` before a number that tells two usages apart. |
+| C5 | Port usage names kept characters such as `+`, `/`, `.`, `(`. | Names only have lower case letters, digits and `_`. Two usages that nothing tells apart get a number (`desk_2`). |
 | C6 | An Aruba AOS-CX configuration was detected as Cisco and converted to nothing. | It is recognised, and converted by its own extractor (`extractors/aruba_cx.ts`). |
 | C7 | A file without hostname created a switch rule with an empty name. | The rule is named after the file, with a warning. |
 | C8 | The member ports of a link aggregation left an unused port usage in the template. | Members get the port usage of their link aggregation and create none. |
